@@ -19,7 +19,7 @@ use impulse_ops::memory_candidate::{
 };
 use impulse_ops::memory_wiring::{
     MemoryCandidateDecision, MemoryCandidateDecisionInput, MemoryCandidateDecisionKind,
-    MemoryCandidateDecisionOutcome,
+    MemoryCandidateDecisionOutcome, MemoryCandidateReviewSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -505,6 +505,38 @@ impl State {
             .collect::<Vec<_>>();
         candidates.sort_by(|left, right| right.staged_at.cmp(&left.staged_at));
         Ok(candidates)
+    }
+
+    /// The review queue plus the ledger revision a decision must name, read as
+    /// one consistent pair (ADR-0020).
+    ///
+    /// Read from disk rather than this process's copy: a decision is checked
+    /// against the ledger on disk, so a revision from a stale copy would be
+    /// refused as a conflict. The ledger is one atomically written file, so a
+    /// single read already pairs the revision with the candidates it covers,
+    /// and no storage lock is taken (a lock would create `.impulse/` in a
+    /// project that has none).
+    pub fn memory_candidate_review_snapshot(
+        &self,
+        project_id: &str,
+    ) -> Result<MemoryCandidateReviewSnapshot> {
+        // Same project boundary as `list_accepted_run_memory_candidates`.
+        let _ = self.list_governed_tasks(project_id)?;
+        let on_disk = MemoryCandidateLedger::load(self.storage())?;
+        let mut candidates = on_disk
+            .candidates
+            .values()
+            .filter(|candidate| candidate.project_id == project_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| right.staged_at.cmp(&left.staged_at));
+        Ok(MemoryCandidateReviewSnapshot {
+            project_id: project_id.to_string(),
+            ledger_revision: on_disk.revision,
+            candidates,
+            promoted_record_count: self.list_promoted_memory_records()?.len(),
+            retrieval_index_dirty: self.memory_retrieval_index_is_dirty()?,
+        })
     }
 }
 
@@ -1317,6 +1349,72 @@ pub(in crate::state) mod tests {
             )
             .unwrap();
         assert_eq!(outcome.decision.resulting_ledger_revision, 8);
+    }
+
+    #[test]
+    fn test_memory_candidate_review_snapshot_pairs_queue_with_current_revision() {
+        let (_root, state, candidate_id) = state_with_candidate();
+        let project_id = state.governed_project_id();
+
+        let before = state.memory_candidate_review_snapshot(&project_id).unwrap();
+        assert_eq!(before.ledger_revision, 0);
+        assert_eq!(before.pending().count(), 1);
+        assert_eq!(before.promoted_record_count, 0);
+        assert!(!before.retrieval_index_dirty);
+
+        // The revision the snapshot hands out is the one a decision accepts.
+        state
+            .decide_memory_candidate(
+                with_project(
+                    promote(&candidate_id, "decide-1", before.ledger_revision),
+                    &state,
+                ),
+                OperatorAuthentication::CapabilityAuthenticated,
+                "2026-09-12T10:00:00Z",
+            )
+            .unwrap();
+
+        let after = state.memory_candidate_review_snapshot(&project_id).unwrap();
+        assert_eq!(after.ledger_revision, 1);
+        assert_eq!(after.pending().count(), 0);
+        assert_eq!(after.candidates.len(), 1);
+        assert_eq!(after.promoted_record_count, 1);
+        assert!(after.retrieval_index_dirty);
+    }
+
+    /// A revision written by another process is what the snapshot reports,
+    /// so a decision planned from it is not refused as a conflict.
+    #[test]
+    fn test_memory_candidate_review_snapshot_reads_revision_from_disk() {
+        let (_root, state, candidate_id) = state_with_candidate();
+        let ledger_path = state.storage().path(MEMORY_CANDIDATES_FILE);
+        let mut on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+        on_disk["revision"] = serde_json::json!(4);
+        std::fs::write(&ledger_path, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        let snapshot = state
+            .memory_candidate_review_snapshot(&state.governed_project_id())
+            .unwrap();
+        assert_eq!(snapshot.ledger_revision, 4);
+        state
+            .decide_memory_candidate(
+                with_project(
+                    promote(&candidate_id, "decide-1", snapshot.ledger_revision),
+                    &state,
+                ),
+                OperatorAuthentication::CapabilityAuthenticated,
+                "2026-09-12T10:00:00Z",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_memory_candidate_review_snapshot_wrong_project_is_refused() {
+        let (_root, state, _candidate_id) = state_with_candidate();
+        assert!(state
+            .memory_candidate_review_snapshot("not-this-project")
+            .is_err());
     }
 
     #[test]

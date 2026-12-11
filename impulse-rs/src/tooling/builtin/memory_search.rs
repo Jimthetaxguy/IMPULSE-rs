@@ -1,8 +1,11 @@
-//! Memory search tool — query GENOME and history via retrieval index
+//! Memory search tool — query GENOME, history, and promoted memory via the
+//! retrieval index
 //!
-//! Allows agents to search Impulse's persistent memory (GENOME.md decisions
-//! and session history) using the retrieval index. Supports keyword and
-//! semantic search modes.
+//! Allows agents to search Impulse's persistent memory (GENOME.md decisions,
+//! session history, and records an operator promoted from the accepted-run
+//! review queue under ADR-0020) using the retrieval index. Pending and
+//! dismissed candidates are never indexed, so they can never be returned
+//! (ADR-0013 rule 9).
 
 use async_trait::async_trait;
 
@@ -26,7 +29,10 @@ impl DynamicTool for MemorySearchTool {
         ToolDescriptor {
             id: "memory_search".into(),
             name: "Memory Search".into(),
-            description: "Search GENOME decisions and session history via retrieval index".into(),
+            description:
+                "Search GENOME decisions, session history, and operator-promoted memory via \
+                 retrieval index"
+                    .into(),
             version: "0.1.0".into(),
             category: ToolCategory::Analysis,
             params: vec![
@@ -39,7 +45,8 @@ impl DynamicTool for MemorySearchTool {
                 },
                 ToolParam {
                     name: "scope".into(),
-                    description: "What to search: 'history', 'genome', or 'all' (default: all)"
+                    description: "What to search: 'history', 'genome', 'promoted', or 'all' \
+                                  (default: all)"
                         .into(),
                     param_type: ParamType::String,
                     required: false,
@@ -219,6 +226,41 @@ impl DynamicTool for MemorySearchTool {
                 Err(e) => {
                     errors.push(serde_json::json!({
                         "source": "genome",
+                        "error": format!("{e:#}"),
+                    }));
+                }
+            }
+        }
+
+        if scope == "promoted" || scope == "all" {
+            // ADR-0020: promoted records live in their own tables. An index
+            // built before ADR-0020 has no such table, and this read-only
+            // connection must not create one, so a missing table is "nothing
+            // promoted yet" rather than an error.
+            match store.table_exists("memory_fts") {
+                Ok(false) => {}
+                Ok(true) => match store.search_memory_keyword(query, limit) {
+                    Ok(rows) => {
+                        for result in rows {
+                            results.push(serde_json::json!({
+                                "source": "promoted",
+                                "id": result.id,
+                                "title": result.title,
+                                "snippet": result.snippet,
+                                "score": result.score,
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(serde_json::json!({
+                            "source": "promoted",
+                            "error": format!("{e:#}"),
+                        }));
+                    }
+                },
+                Err(e) => {
+                    errors.push(serde_json::json!({
+                        "source": "promoted",
                         "error": format!("{e:#}"),
                     }));
                 }
@@ -673,6 +715,95 @@ mod tests {
         assert!(
             !result.output["errors"].as_array().unwrap().is_empty(),
             "the real failure must be visible in errors: {}",
+            result.output
+        );
+    }
+
+    fn index_one_promoted_record(dir: &std::path::Path) {
+        use crate::retrieval::store::{MemoryRecordUpsert, RetrievalStore};
+
+        let store = RetrievalStore::open(dir).unwrap();
+        store.init_schema().unwrap();
+        store
+            .upsert_memory_record(MemoryRecordUpsert {
+                record_id: "memory-record-abc",
+                project_id: "project-a",
+                scope: "project",
+                kind: "accepted_run_outcome",
+                valid_from: "2026-12-11T00:00:00Z",
+                title: "Accepted: adopt the zircon retry policy",
+                body: "The operator promoted the zircon retry policy run.",
+                source_json: "{}",
+                search_text: "Accepted: adopt the zircon retry policy The operator promoted \
+                              the zircon retry policy run.",
+                content_hash: "sha256-mem-v1:abc",
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_execute_promoted_scope_returns_operator_promoted_records() {
+        let dir = tempfile::TempDir::new().unwrap();
+        index_one_promoted_record(dir.path());
+        let ctx = ToolContext {
+            impulse_dir: dir.path().to_path_buf(),
+            ..ToolContext::with_all_capabilities()
+        };
+
+        let tool = MemorySearchTool;
+        for scope in ["promoted", "all"] {
+            let result = tool
+                .execute(serde_json::json!({"query": "zircon", "scope": scope}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(result.output["count"], 1, "{scope}: {}", result.output);
+            assert_eq!(result.output["results"][0]["source"], "promoted");
+            assert_eq!(result.output["results"][0]["id"], "memory-record-abc");
+            assert!(
+                result.output["errors"].as_array().unwrap().is_empty(),
+                "{}",
+                result.output
+            );
+        }
+
+        let history_only = tool
+            .execute(
+                serde_json::json!({"query": "zircon", "scope": "history"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            history_only.output["count"], 0,
+            "a history-only search must not reach promoted memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_index_without_promoted_tables_reports_no_promoted_error() {
+        // An index written before ADR-0020 has no memory tables, and the
+        // read-only connection must not create them. "all" stays clean.
+        let dir = tempfile::TempDir::new().unwrap();
+        index_one_promoted_record(dir.path());
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("retrieval.db")).unwrap();
+            conn.execute_batch("DROP TABLE memory_fts; DROP TABLE memory_records;")
+                .unwrap();
+        }
+        let ctx = ToolContext {
+            impulse_dir: dir.path().to_path_buf(),
+            ..ToolContext::with_all_capabilities()
+        };
+
+        let result = MemorySearchTool
+            .execute(serde_json::json!({"query": "zircon", "scope": "all"}), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(result.output["count"], 0, "{}", result.output);
+        assert!(
+            result.output["errors"].as_array().unwrap().is_empty(),
+            "a pre-ADR-0020 index must not surface a missing-table error: {}",
             result.output
         );
     }
