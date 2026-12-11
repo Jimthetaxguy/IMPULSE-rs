@@ -574,9 +574,12 @@ fn test_dioxus_desktop_launch_binary_is_feature_gated() {
     assert!(launcher_text.contains("dioxus::LaunchBuilder::desktop()"));
     assert!(launcher_text.contains(".with_cfg(desktop_config())"));
     // The launcher now assembles the live host context and launches the
-    // bridge-mounting root component instead of the bare shell.
+    // bridge-mounting root component instead of the bare shell. That root is
+    // wrapped once so the opt-in packaged-launch probe can mount beside it.
     assert!(launcher_text.contains("install_live_host_context(LiveHostContext::new("));
-    assert!(launcher_text.contains(".launch(LiveDesktopApp);"));
+    assert!(launcher_text.contains(".launch(PackagedDesktopApp);"));
+    assert!(launcher_text.contains("use_launch_probe();"));
+    assert!(launcher_text.contains("LiveDesktopApp {}"));
 }
 
 #[test]

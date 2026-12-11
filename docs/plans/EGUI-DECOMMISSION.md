@@ -177,12 +177,18 @@ owner of the same paths appears.
 
 Preferred Dioxus packaging path:
 
-- [ ] Build `impulse-desktop` with `--features desktop-app --bin impulse-desktop` for each target.
-- [ ] Move bundle metadata/icon ownership out of `impulse-gui`.
-- [ ] Package the Dioxus binary and required `impulse-rs` companion binary explicitly.
-- [ ] Add an artifact inspection and macOS launch smoke that fails if the app exits immediately,
-      cannot load local xterm assets, or never reports the live Dioxus bridge status.
-- [ ] Make the tag release consume only the proven Dioxus package recipe.
+- [x] Build `impulse-desktop` with `--features desktop-app --bin impulse-desktop` for each target
+      (`aarch64-apple-darwin`, `x86_64-apple-darwin`; `scripts/build-macos-app.sh`).
+- [x] Move bundle metadata/icon ownership out of `impulse-gui`
+      (`impulse-desktop/packaging/macos/`).
+- [x] Package the Dioxus binary and required `impulse-rs` companion binary explicitly (`ion` too,
+      since the runtime resolves it beside the cockpit).
+- [x] Add an artifact inspection and macOS launch smoke that fails if the app exits immediately,
+      cannot load local xterm assets, or never reports the live Dioxus bridge status
+      (`scripts/smoke-macos-app.sh` with the opt-in `IMPULSE_DESKTOP_LAUNCH_PROBE` report).
+- [x] Make the tag release consume only the proven Dioxus package recipe (`build-desktop-macos`
+      in `release.yml` builds, smokes, then uploads each DMG).
+- [ ] Sign with a Developer ID and notarize (needs the maintainer's Apple developer team).
 
 Fallback CLI-only path, explicitly chosen on 2026-09-14 for release truth. The legacy GUI source
 remains preserved; the inactive bundler entry point now refuses before any artifact mutation.

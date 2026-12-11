@@ -308,9 +308,9 @@ The packaged executable is `impulse-rs`. Governed producer commands are `impulse
 
 ### Release
 
-Tagged releases publish the `impulse-rs` CLI for macOS (Intel and Apple silicon) and Linux (x86_64 and ARM64), with `SHA256SUMS.txt`. The release workflow builds each CLI, smoke-tests the renamed executable's root, daemon, and MCP serve help parsers on its native architecture, and checks the four-artifact checksum set. GitHub Release publication runs for pushed `v*` tags.
+Tagged releases publish the `impulse-rs` CLI for macOS (Intel and Apple silicon) and Linux (x86_64 and ARM64), the Dioxus cockpit as `Impulse-macos-aarch64.dmg` and `Impulse-macos-x86_64.dmg`, and `SHA256SUMS.txt` over all six files. The release workflow builds each CLI, smoke-tests the renamed executable's root, daemon, and MCP serve help parsers on its native architecture, and checks the full checksum set. GitHub Release publication runs for pushed `v*` tags.
 
-Desktop `.app` bundles and DMGs are unavailable until the Dioxus packaging gates in [EGUI decommission, Track A / R1](docs/plans/EGUI-DECOMMISSION.md) are met. `impulse-rs/scripts/build-macos-app.sh` exits with an explanation before it builds. The CLI-only release path does not accept the Dioxus host and does not retire the Tauri adapter. There is no hosted application deploy; Impulse runs locally.
+`impulse-rs/scripts/build-macos-app.sh` builds `Impulse.app` (cockpit plus `impulse-rs` and `ion` in `Contents/MacOS`, xterm assets in `Contents/Resources/assets`) and the DMG; bundle metadata and the icon live in `impulse-rs/impulse-desktop/packaging/macos/`. `impulse-rs/scripts/smoke-macos-app.sh` launches the packaged app with `IMPULSE_DESKTOP_LAUNCH_PROBE` set and fails unless it stays up, reports the live bridge, and loads local xterm assets. The app is not Developer ID signed or notarized. Packaged launch does not accept the Dioxus host and does not retire the Tauri adapter. There is no hosted application deploy; Impulse runs locally.
 
 ### Doc contract check
 
