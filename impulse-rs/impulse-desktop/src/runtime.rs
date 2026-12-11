@@ -20,7 +20,7 @@ use impulse_ops::governed_wiring::{
 };
 use impulse_ops::role_assignment::{AgentRoleAssignment, EnforcementStrength, RoleCompatibility};
 use impulse_ops::{AgentRole, AgentStatus, ContextHealthSummary, MachineTarget};
-use impulse_term::TerminalBackend;
+use impulse_term::{backend::TerminationOutcome, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -759,13 +759,13 @@ impl LaunchCallbackGate {
 }
 
 /// Terminates and reaps a runtime's PTY child, returning an error unless the
-/// exit is confirmed. Production always uses [`TerminalBackend::kill`]. It is
+/// exit is confirmed. Production uses [`TerminalBackend::terminate`]. It is
 /// injectable only so tests can reach the unconfirmed-termination paths
 /// without needing a real process that refuses to die.
-type Terminator = Arc<dyn Fn(&TerminalBackend) -> Result<(), String> + Send + Sync>;
+type Terminator = Arc<dyn Fn(&TerminalBackend) -> Result<TerminationOutcome, String> + Send + Sync>;
 
 fn default_terminator() -> Terminator {
-    Arc::new(|backend: &TerminalBackend| backend.kill().map_err(|error| error.to_string()))
+    Arc::new(|backend: &TerminalBackend| backend.terminate().map_err(|error| error.to_string()))
 }
 
 struct DesktopRuntimeInner {
@@ -1374,7 +1374,7 @@ impl DesktopRuntime {
             };
             if let Some((message, abort_reason)) = refusal {
                 match (self.inner.terminate)(&backend) {
-                    Ok(()) => {
+                    Ok(_) => {
                         let abort_error =
                             record_launch_abort(gateway.as_ref(), task, abort_reason).err();
                         launch_callback_gate.open();
@@ -1748,17 +1748,20 @@ impl DesktopRuntime {
         let governed_task = record.governed_task.clone();
         let confirmed_exit = record.confirmed_exit.clone();
         record.input.stop();
-        if let Err(error) = (self.inner.terminate)(&record.backend) {
-            self.lock_state()
-                .agents
-                .insert(request.session_id.clone(), record);
-            return Err(DesktopBridgeError::TerminalTerminationFailed {
-                message: format!(
-                    "session {} remains managed because process termination was not confirmed (its input is stopped): {error}",
-                    request.session_id
-                ),
-            });
-        }
+        let termination = match (self.inner.terminate)(&record.backend) {
+            Ok(termination) => termination,
+            Err(error) => {
+                self.lock_state()
+                    .agents
+                    .insert(request.session_id.clone(), record);
+                return Err(DesktopBridgeError::TerminalTerminationFailed {
+                    message: format!(
+                        "session {} remains managed because process termination was not confirmed (its input is stopped): {error}",
+                        request.session_id
+                    ),
+                });
+            }
+        };
         let should_drain = self
             .inner
             .lifecycle_dispatcher
@@ -1771,14 +1774,23 @@ impl DesktopRuntime {
             governed_task.as_ref(),
             self.inner.governed_task_gateway.as_ref(),
         ) {
+            use impulse_ops::governed_task::GovernedExitKind;
+
+            let (reason, exit_kind) = match termination {
+                TerminationOutcome::AlreadyExited => (None, GovernedExitKind::Natural),
+                TerminationOutcome::KillRequested => (
+                    Some("operator closed runtime".to_string()),
+                    GovernedExitKind::OperatorCancelled,
+                ),
+            };
             record_confirmed_exit(
                 gateway.as_ref(),
                 &task.project_id,
                 &task.id,
                 &confirmed_exit,
                 "runtime-close",
-                Some("operator closed runtime".to_string()),
-                impulse_ops::governed_task::GovernedExitKind::OperatorCancelled,
+                reason,
+                exit_kind,
             )
             .err()
         } else {
@@ -4560,7 +4572,7 @@ mod tests {
             if fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("test terminator: termination not confirmed".to_string());
             }
-            backend.kill().map_err(|error| error.to_string())
+            backend.terminate().map_err(|error| error.to_string())
         })
     }
 
@@ -4829,6 +4841,101 @@ mod tests {
             .snapshot_agents()
             .iter()
             .all(|agent| agent.agent_id != snapshot.agent_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_close_after_pty_child_exits_records_natural_exit() {
+        use std::sync::mpsc;
+
+        struct HoldPtyOutput {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl DesktopEventSink for HoldPtyOutput {
+            fn emit(&self, event: DesktopEvent) {
+                if matches!(event, DesktopEvent::TerminalOutput { .. })
+                    && self.entered.send(()).is_ok()
+                {
+                    let _ = self
+                        .release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15));
+                }
+            }
+        }
+
+        let (entered, output_started) = mpsc::channel();
+        let (release_output, release) = mpsc::channel();
+        let gateway = Arc::new(TestGovernedTaskGateway::default());
+        let runtime = DesktopRuntime::builder()
+            .with_governed_task_gateway(gateway.clone())
+            .with_event_sink(Arc::new(HoldPtyOutput {
+                entered,
+                release: Mutex::new(release),
+            }))
+            .build();
+        let mut request = spawn_request(24, 80, Some("sh"));
+        let workspace = bind_to_temporary_workspace(&mut request);
+        request.args = vec![
+            "-c".to_string(),
+            concat!(
+                "while [ ! -f start ]; do sleep 0.01; done; ",
+                "printf x; ",
+                "while [ ! -f finish ]; do sleep 0.01; done"
+            )
+            .to_string(),
+        ];
+        request.task = Some("finish before operator close".to_string());
+        request.role_assignment = Some(role_assignment(
+            "workspace.target",
+            EnforcementStrength::Mediated,
+            true,
+        ));
+        let snapshot = runtime.spawn_agent(request).unwrap();
+        let task_id = snapshot.governed_task_id.unwrap();
+
+        // Keep the PTY reader in its output callback so EOF cannot remove the
+        // runtime. The shell can still finish after it writes its small output.
+        std::fs::write(workspace.path().join("start"), []).unwrap();
+        output_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::write(workspace.path().join("finish"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runtime.snapshot_agents().is_empty() {
+            assert!(Instant::now() < deadline, "shell did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            gateway.task(&task_id).unwrap().execution_state,
+            GovernedExecutionState::Running
+        );
+
+        let state = crate::host_commands::DesktopShellState::new(
+            Arc::new(runtime),
+            Arc::new(crate::workspace::WorkspaceRegistry::empty()),
+            Arc::new(crate::McpToolRegistry::with_builtins()),
+            workspace.path().to_path_buf(),
+        );
+        let response = crate::host_bridge::dispatch_host_invoke(
+            &state,
+            crate::host_bridge::HostInvokeRequest {
+                id: "close-after-exit".to_string(),
+                command: crate::host_commands::AGENT_CLOSE_COMMAND.to_string(),
+                payload: serde_json::json!({ "request": { "session_id": snapshot.agent_id } }),
+            },
+        )
+        .await;
+        assert!(response.ok, "{response:?}");
+        drop(release_output);
+
+        let task = gateway.task(&task_id).unwrap();
+        assert_eq!(task.execution_state, GovernedExecutionState::RuntimeExited);
+        assert_eq!(
+            task.exit_kind,
+            impulse_ops::governed_task::GovernedExitKind::Natural
+        );
     }
 
     /// Characterization of the composite "ended locally, durable exit not recorded"
