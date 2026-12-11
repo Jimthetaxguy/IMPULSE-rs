@@ -838,13 +838,29 @@ impl State {
     /// Only projected records are passed to the indexer, so a pending or
     /// dismissed candidate can never enter the index (ADR-0013 rule 9). Returns
     /// how many records were indexed.
+    ///
+    /// The promoted-memory log lock is held from the record snapshot through
+    /// the clean stamp. A decision takes the same lock to commit, so no
+    /// promotion can land between the snapshot and the stamp: otherwise an
+    /// older reindex could stamp the marker clean over a newer, unindexed
+    /// projection, and concurrent reindexes would collide on the retrieval
+    /// index lock.
     pub fn index_promoted_memory_records(&self, now: &str) -> Result<usize> {
-        let records = self.list_promoted_memory_records()?;
+        let log = self
+            .memory_log
+            .lock()
+            .map_err(|error| anyhow::anyhow!("promoted memory log lock poisoned: {error}"))?;
+        let records = log
+            .projected_records()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let indexed = crate::retrieval::index_promoted_memory(self.storage().base_path(), &records)
             .context("Failed to index promoted memory records")?;
         let borrowed = records.iter().collect::<Vec<_>>();
         let digest = super::memory_record::projection_digest(&render_projection(&borrowed));
         super::memory_record::stamp_indexed(self.storage(), &digest, now)?;
+        drop(log);
         Ok(indexed)
     }
 
@@ -1380,6 +1396,77 @@ pub(in crate::state) mod tests {
         assert_eq!(after.candidates.len(), 1);
         assert_eq!(after.promoted_record_count, 1);
         assert!(after.retrieval_index_dirty);
+    }
+
+    /// Concurrent promote-then-reindex calls must leave the marker matching the
+    /// newest projection, with no reindex colliding on the retrieval index
+    /// lock. This guards the end state; the snapshot-to-stamp window itself is
+    /// closed structurally by holding the memory log lock across it.
+    #[test]
+    fn test_concurrent_promotions_with_reindex_leave_the_index_current() {
+        let (_root, state) = state();
+        for suffix in ["one", "two", "three", "four"] {
+            accept_run(&state, suffix);
+        }
+        let project_id = state.governed_project_id();
+        let candidates = state
+            .list_accepted_run_memory_candidates(&project_id)
+            .unwrap();
+        assert_eq!(candidates.len(), 4);
+
+        let handles = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let state = state.clone();
+                let project_id = project_id.clone();
+                std::thread::spawn(move || {
+                    // Retry on a revision conflict with the other threads,
+                    // as an operator would after re-reading the queue.
+                    for attempt in 0..50 {
+                        let revision = state
+                            .memory_candidate_review_snapshot(&project_id)
+                            .unwrap()
+                            .ledger_revision;
+                        let mut input = promote(
+                            &candidate.id,
+                            &format!("decide-{index}-{attempt}"),
+                            revision,
+                        );
+                        input.project_id = project_id.clone();
+                        match state.decide_memory_candidate(
+                            input,
+                            OperatorAuthentication::CapabilityAuthenticated,
+                            "2026-12-11T10:00:00Z",
+                        ) {
+                            Ok(_) => {
+                                state
+                                    .index_promoted_memory_records("2026-12-11T10:00:01Z")
+                                    .expect("a reindex must not collide with another");
+                                return;
+                            }
+                            Err(error) if format!("{error:#}").contains("revision") => continue,
+                            Err(error) => panic!("unexpected decision error: {error:#}"),
+                        }
+                    }
+                    panic!("candidate {index} never committed");
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let records = state.list_promoted_memory_records().unwrap();
+        assert_eq!(records.len(), 4);
+        let borrowed = records.iter().collect::<Vec<_>>();
+        let current = super::super::memory_record::projection_digest(&render_projection(&borrowed));
+        let marker = super::super::memory_record::read_index_marker(state.storage())
+            .unwrap()
+            .expect("the reindex stamps a marker");
+        assert_eq!(marker.projection_digest, current);
+        assert_eq!(marker.indexed_digest.as_deref(), Some(current.as_str()));
+        assert!(!state.memory_retrieval_index_is_dirty().unwrap());
     }
 
     /// A revision written by another process is what the snapshot reports,

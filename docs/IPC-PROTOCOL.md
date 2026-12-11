@@ -216,7 +216,7 @@ reads the file — see ADR-0018.
 | Request | Data | Since | Description |
 |---------|------|-------|-------------|
 | `ListMemoryCandidates` | `{request: {project_id}}` | v10 | Review queue: candidates newest first, current `ledger_revision`, promoted record count, index state |
-| `DecideMemoryCandidate` | `{request: {decision: {request_id, project_id, candidate_id, decision, actor, expected_ledger_revision}}}` | v10 | Promote (`{"promote": {}}`) or dismiss (`{"dismiss": {"reason"}}`) one candidate (operator-class) |
+| `DecideMemoryCandidate` | `{request: {decision: {request_id, project_id, candidate_id, decision, actor, expected_ledger_revision}}}` | v10 | Promote (`{"kind": "promote"}`) or dismiss (`{"kind": "dismiss", "data": {"reason": "..."}}`) one candidate (operator-class) |
 
 `DecideMemoryCandidate` is idempotent by `request_id`, compare-and-swap on
 `expected_ledger_revision`, and stamps `authentication` from the connection class. A promotion
