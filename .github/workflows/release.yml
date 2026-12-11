@@ -9,6 +9,9 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'impulse-rs/**'
+  # Manual runs build, sign and notarize (when the Apple secrets exist) without
+  # publishing a release; use one to check the signing setup after adding secrets.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -107,6 +110,31 @@ jobs:
           workspaces: impulse-rs
           key: desktop-${{ matrix.target }}
 
+      # Developer ID signing is optional: with no Apple secrets (forks, Dependabot,
+      # or before they are added) every signing step below is skipped and the job
+      # builds the unsigned DMGs. See impulse-desktop/packaging/macos/SIGNING.md.
+      - name: Detect signing configuration
+        id: signing
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: scripts/macos-signing.sh detect
+
+      - name: Import Developer ID certificate
+        if: steps.signing.outputs.sign == 'true'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: scripts/macos-signing.sh keychain-setup
+
       - name: Resolve bundle version
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
@@ -117,11 +145,28 @@ jobs:
 
       - name: Build Impulse.app and DMG
         run: |
+          sign_args=()
+          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
+            sign_args=(--codesign-identity "$MACOS_SIGNING_IDENTITY")
+          fi
           scripts/build-macos-app.sh --target "$DESKTOP_TARGET" --version "$DESKTOP_VERSION" \
-            --out "$RUNNER_TEMP/desktop"
+            --out "$RUNNER_TEMP/desktop" "${sign_args[@]}"
 
       - name: Launch smoke (live bridge + local xterm assets)
         run: scripts/smoke-macos-app.sh "$RUNNER_TEMP/desktop/Impulse.app" --timeout 90
+
+      - name: Notarize and staple DMG
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          scripts/macos-signing.sh notarize "$RUNNER_TEMP/desktop/$DESKTOP_ARTIFACT" \
+            "$RUNNER_TEMP/desktop/Impulse.app"
 
       - name: Stage DMG
         run: |
@@ -135,6 +180,10 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
+
+      - name: Remove signing keychain
+        if: always() && steps.signing.outputs.sign == 'true'
+        run: scripts/macos-signing.sh keychain-cleanup
 
   package-cli:
     name: Verify release assets
@@ -191,15 +240,29 @@ jobs:
           name: impulse-cli-release
           path: artifacts
 
+      # On a release tag, scripts/macos-signing.sh detect fails the build unless the
+      # signing secrets are either all absent (unsigned) or complete with notarization,
+      # so the certificate secret alone says which note is true.
+      - name: Write release notes
+        env:
+          MACOS_SIGNED: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+        run: |
+          {
+            echo "This release contains the impulse-rs CLI for macOS and Linux (Intel/Apple silicon and x86_64/ARM64 respectively), the Impulse desktop cockpit as a macOS DMG for Apple silicon and Intel, plus SHA-256 checksums."
+            echo "Each Impulse.app passed a packaged launch smoke (live Dioxus bridge, local xterm assets) on its native runner before upload."
+            if [[ "$MACOS_SIGNED" == "true" ]]; then
+              echo "The desktop app is signed with a Developer ID, uses the hardened runtime, and each DMG is notarized by Apple and stapled, so it opens without a Gatekeeper warning."
+            else
+              echo "The desktop app is not yet signed with a Developer ID or notarized, so macOS Gatekeeper blocks a downloaded copy until its quarantine flag is cleared (xattr -dr com.apple.quarantine /Applications/Impulse.app)."
+            fi
+          } > "$RUNNER_TEMP/release-notes.md"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
-          body: |
-            This release contains the impulse-rs CLI for macOS and Linux (Intel/Apple silicon and x86_64/ARM64 respectively), the Impulse desktop cockpit as a macOS DMG for Apple silicon and Intel, plus SHA-256 checksums.
-            Each Impulse.app passed a packaged launch smoke (live Dioxus bridge, local xterm assets) on its native runner before upload.
-            The desktop app is not yet signed with a Developer ID or notarized, so macOS Gatekeeper blocks a downloaded copy until its quarantine flag is cleared (xattr -dr com.apple.quarantine /Applications/Impulse.app).
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             artifacts/impulse-rs-darwin-x86_64
             artifacts/impulse-rs-darwin-aarch64

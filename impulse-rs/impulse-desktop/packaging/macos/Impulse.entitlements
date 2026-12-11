@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened runtime entitlements for Impulse.app (Developer ID, not sandboxed).
+
+  Intentionally empty. Checked against the macOS dependency graph on 2026-12-11:
+  - The cockpit renders in WKWebView; WebKit runs its JIT in its own WebContent process,
+    so the app needs no com.apple.security.cs.allow-jit.
+  - impulse-desktop, impulse-rs and ion load no unsigned code at runtime (no wasmtime,
+    pyo3, V8 or dlopen of user libraries). dioxus pulls in libloading only through
+    subsecond hot-patching, which release builds do not use.
+  - Child processes (shells, agents, PTYs) are separate executables with their own
+    signatures; the parent's hardened runtime does not restrict them.
+
+  Add an entitlement here only with the failure that needs it, and re-run the
+  "Release" workflow manually to notarize and smoke the signed build.
+-->
+<plist version="1.0">
+<dict/>
+</plist>
