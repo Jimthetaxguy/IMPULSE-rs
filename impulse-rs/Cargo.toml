@@ -57,7 +57,7 @@ serde_yaml = "0.9"
 # in the lockfile through other dependencies.
 futures = "0.3"
 tower = { version = "0.5", features = ["limit", "util"] }
-rusqlite = { version = "0.32", features = ["bundled", "load_extension"] }
+rusqlite = { version = "0.41", features = ["bundled", "load_extension"] }
 sha2 = "0.10"
 impulse-ops = { path = "impulse-ops" }
 impulse-ion = { path = "impulse-ion" }
@@ -112,13 +112,13 @@ datafusion = { version = "55", optional = true }
 
 # Office document handling (optional)
 # Enable with --features office-support
-calamine = { version = "0.37", optional = true }
+calamine = { version = "0.40", optional = true }
 # Central-directory pre-scan of xlsx/docx containers before parsing (ion document_read)
 zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
 # Streaming docx text extraction for ion document_read, independent of calamine's XML version.
 # Calamine no longer shares this version: retain the Word reader's existing
 # declared-text-encoding support explicitly rather than through feature unification.
-quick-xml = { version = "0.31", optional = true, features = ["encoding"] }
+quick-xml = { version = "0.41", optional = true, features = ["encoding"] }
 # PDF text-layer extraction for ion document_read (Stage 1b-B). Text layer only, page-by-page
 # via the public output_doc_page/PlainTextOutput API so page count and the extracted-character
 # budget can be enforced before/between pages; never renders images (PlainTextOutput has no
