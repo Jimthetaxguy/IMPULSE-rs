@@ -74,9 +74,71 @@ jobs:
           path: ${{ matrix.artifact }}
           if-no-files-found: error
 
+  build-desktop-macos:
+    name: Build desktop app (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            artifact: Impulse-macos-aarch64.dmg
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            artifact: Impulse-macos-x86_64.dmg
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/impulse-rs/target
+      DESKTOP_TARGET: ${{ matrix.target }}
+      DESKTOP_ARTIFACT: ${{ matrix.artifact }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: impulse-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: impulse-rs
+          key: desktop-${{ matrix.target }}
+
+      - name: Resolve bundle version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            echo "DESKTOP_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "DESKTOP_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' impulse-desktop/Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Impulse.app and DMG
+        run: |
+          scripts/build-macos-app.sh --target "$DESKTOP_TARGET" --version "$DESKTOP_VERSION" \
+            --out "$RUNNER_TEMP/desktop"
+
+      - name: Launch smoke (live bridge + local xterm assets)
+        run: scripts/smoke-macos-app.sh "$RUNNER_TEMP/desktop/Impulse.app" --timeout 90
+
+      - name: Stage DMG
+        run: |
+          cp "$RUNNER_TEMP/desktop/$DESKTOP_ARTIFACT" "../$DESKTOP_ARTIFACT"
+          hdiutil imageinfo "../$DESKTOP_ARTIFACT" >/dev/null
+          ls -lh "../$DESKTOP_ARTIFACT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+
   package-cli:
-    name: Verify CLI release assets
-    needs: build-cli
+    name: Verify release assets
+    needs: [build-cli, build-desktop-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download CLI artifacts
@@ -86,11 +148,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Impulse-macos-*
+          path: artifacts
+          merge-multiple: true
+
       - name: Generate and verify checksums
         working-directory: artifacts
         run: |
           sha256sum impulse-rs-darwin-x86_64 impulse-rs-darwin-aarch64 \
-            impulse-rs-linux-x86_64 impulse-rs-linux-aarch64 > SHA256SUMS.txt
+            impulse-rs-linux-x86_64 impulse-rs-linux-aarch64 \
+            Impulse-macos-aarch64.dmg Impulse-macos-x86_64.dmg > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
       - name: Upload verified release assets
@@ -103,6 +173,8 @@ jobs:
             artifacts/impulse-rs-darwin-aarch64
             artifacts/impulse-rs-linux-x86_64
             artifacts/impulse-rs-linux-aarch64
+            artifacts/Impulse-macos-aarch64.dmg
+            artifacts/Impulse-macos-x86_64.dmg
             artifacts/SHA256SUMS.txt
 
   release:
@@ -125,11 +197,14 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            This release contains the impulse-rs CLI for macOS and Linux (Intel/Apple silicon and x86_64/ARM64 respectively), plus SHA-256 checksums.
-            Desktop app bundles and DMGs are unavailable until the Dioxus packaging and launch gates in docs/plans/EGUI-DECOMMISSION.md are satisfied.
+            This release contains the impulse-rs CLI for macOS and Linux (Intel/Apple silicon and x86_64/ARM64 respectively), the Impulse desktop cockpit as a macOS DMG for Apple silicon and Intel, plus SHA-256 checksums.
+            Each Impulse.app passed a packaged launch smoke (live Dioxus bridge, local xterm assets) on its native runner before upload.
+            The desktop app is not yet signed with a Developer ID or notarized, so macOS Gatekeeper blocks a downloaded copy until its quarantine flag is cleared (xattr -dr com.apple.quarantine /Applications/Impulse.app).
           files: |
             artifacts/impulse-rs-darwin-x86_64
             artifacts/impulse-rs-darwin-aarch64
             artifacts/impulse-rs-linux-x86_64
             artifacts/impulse-rs-linux-aarch64
+            artifacts/Impulse-macos-aarch64.dmg
+            artifacts/Impulse-macos-x86_64.dmg
             artifacts/SHA256SUMS.txt

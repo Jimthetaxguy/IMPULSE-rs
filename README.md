@@ -99,16 +99,20 @@ operator-owned blanket rule already hides them. Init preserves but warns about t
 ### Release artifacts
 
 Tagged releases contain the `impulse-rs` CLI for macOS (Intel and Apple silicon) and Linux
-(x86_64 and ARM64), with `SHA256SUMS.txt`. The release workflow builds each CLI, smoke-tests
-the renamed executable’s root, daemon, and MCP serve help parsers on its native architecture,
-then verifies the complete four-artifact checksum set. Relevant pull requests run the same build/package checks with read-only permissions;
-GitHub Release publication runs only for pushed `v*` tags.
+(x86_64 and ARM64), the Dioxus desktop cockpit as `Impulse-macos-aarch64.dmg` and
+`Impulse-macos-x86_64.dmg`, and `SHA256SUMS.txt` over all six files. The release workflow builds
+each CLI and smoke-tests the renamed executable’s root, daemon, and MCP serve help parsers on its
+native architecture. Relevant pull requests run the same build/package checks with read-only
+permissions; GitHub Release publication runs only for pushed `v*` tags.
 
-Desktop `.app` bundles and DMGs are unavailable until the Dioxus packaging and real launch gates
-in [EGUI decommission, Track A / R1](docs/plans/EGUI-DECOMMISSION.md#r1--make-release-state-truthful)
-are satisfied. The old `scripts/build-macos-app.sh` entry point exits with an explanation before
-building or changing artifacts. This CLI-only release path does not satisfy Dioxus operational
-acceptance or unblock Tauri-adapter retirement.
+The desktop DMG comes from `impulse-rs/scripts/build-macos-app.sh`, which bundles
+`impulse-desktop` with the `impulse-rs` and `ion` companion binaries and the vendored xterm
+assets (layout in [`impulse-desktop/packaging/macos`](impulse-rs/impulse-desktop/packaging/macos/README.md)).
+`impulse-rs/scripts/smoke-macos-app.sh` then launches the packaged app on its native runner and
+fails unless the process stays up, the live Dioxus bridge reports ready, and the local xterm
+script, addon, and stylesheet load. The app is not yet Developer ID signed or notarized, so
+Gatekeeper blocks a downloaded copy until its quarantine flag is cleared. Packaged launch is not
+full Dioxus operational acceptance and does not by itself unblock Tauri-adapter retirement.
 
 ### Governed Builder workflow
 
