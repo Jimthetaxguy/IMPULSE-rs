@@ -753,6 +753,12 @@ mod tests {
     /// when one project fails mid-sweep.
     #[test]
     fn test_native_sweep_paths_error_accumulation() {
+        // The error comes from an unreadable target/, and root can read it.
+        #[cfg(unix)]
+        if crate::test_support::running_as_root() {
+            eprintln!("skipped as root: an unreadable directory cannot make the sweep fail");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
 
         // Project A: valid, with a stale file
@@ -777,19 +783,25 @@ mod tests {
             fs::set_permissions(proj_a.join("target"), fs::Permissions::from_mode(0o000)).unwrap();
         }
 
-        let result = native_sweep_paths(&[tmp.path().to_path_buf()], 30, false).unwrap();
+        let result = native_sweep_paths(&[tmp.path().to_path_buf()], 30, false);
 
         // On Unix: proj-a fails (permission denied), proj-b succeeds
         // On non-Unix: both succeed (no permission trick available)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            // Restore permissions before any assertion can panic and leave
+            // an unreadable directory behind for TempDir's cleanup.
+            fs::set_permissions(proj_a.join("target"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let result = result.unwrap();
+
+        #[cfg(unix)]
+        {
             // proj-b should still have been cleaned
             assert!(!proj_b.join("target/old.o").exists());
             // There should be at least one error from proj-a
             assert!(!result.errors.is_empty());
-            // Restore permissions for cleanup
-            fs::set_permissions(proj_a.join("target"), fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         #[cfg(not(unix))]
