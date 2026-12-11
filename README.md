@@ -19,12 +19,13 @@ proprietary runtime internals. Memory is a governed platform service, not the wh
 >
 > **Live today:** PTY lifecycle, daemon workbench truth, registry-backed platform identity,
 > capability-checked tools, governed-task producers (`rust_workspace_v1`), accepted-run memory
-> candidates (review queue — not auto-written to `GENOME.md`), Ion's native REPL/tool loop under
+> candidates (review queue — not auto-written to `GENOME.md` — with operator-only promote and
+> dismiss through `impulse-rs memory-review`), Ion's native REPL/tool loop under
 > the ADR-0017 loop contract, and Ion's read-only `document_read` tool for spreadsheets and Word
 > files. Worker claim, verifier evidence, supervisor judgment, and operator approval stay separate.
 >
-> **Still forming:** generalized role contracts, adapter capability negotiation, explicit memory
-> promotion/dismissal, and stronger structural enforcement across runtimes. See
+> **Still forming:** generalized role contracts, adapter capability negotiation, cockpit memory
+> promotion/dismissal controls, and stronger structural enforcement across runtimes. See
 > [`VISION.md`](VISION.md) for the live-versus-target boundary.
 
 ## Why
@@ -165,13 +166,18 @@ rationales. Its ID hashes the exact JSON bytes from a fixed ordered, versioned s
 maps, floats, or Unicode semantic normalization), and its source assurance distinguishes
 daemon-profiled evidence from caller-composed evidence without overstating declared operator identity.
 
-The Dioxus Memory view exposes these candidates as **Pending review — not stored in GENOME**. V1
-has no promote, edit, or dismiss action. Candidate staging never mutates `GENOME.md` or
-`HISTORY.jsonl`; explicit semantic promotion/dismissal remains a later contract.
+The Dioxus Memory view exposes these candidates as **Pending review — not stored in GENOME**.
+Promotion and dismissal (ADR-0020, protocol v10) are operator-class daemon requests: run
+`impulse-rs memory-review list` to see the queue, and `impulse-rs --daemon memory-review promote
+<id>` or `dismiss <id> --reason …` to decide one. A promotion appends to `MEMORY.jsonl`, regenerates
+`GENOME_PROJECTION.md`, and reindexes promoted records so Ion's `memory_search` (scope `promoted`)
+can retrieve them. The cockpit has no Promote/Dismiss button yet. Candidate staging never mutates
+`GENOME.md` or `HISTORY.jsonl`.
 Persisted request receipts make replay idempotent and the per-task daemon lock prevents concurrent
 duplicate producer execution. This is not crash-safe exactly-once execution: if the daemon exits
 after a command/model side effect but before its receipt is durably stored, a retry can run that
-producer again. A durable producer reservation journal remains the next reliability boundary.
+producer again. The durable producer reservation journal (`PRODUCER_RESERVATIONS.json`) now
+reconciles such interrupted runs to `needs_rerun` instead of repeating them silently.
 The next forcing function is one process-level workflow that launches Builder and Supervisor
 runtimes through acceptance and observes exactly one staged candidate. Stronger same-user actor
 authorization and multi-workspace daemon routing remain open; explicit candidate promotion and

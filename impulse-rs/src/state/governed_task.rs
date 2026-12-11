@@ -2555,7 +2555,7 @@ fn new_event(
 }
 
 #[cfg(test)]
-pub(in crate::state) mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Barrier};
 
     #[cfg(unix)]
@@ -2595,7 +2595,7 @@ pub(in crate::state) mod tests {
     // Shared with `state::memory_candidate::tests` (ADR-0020): reaching an
     // accepted governed run is the only way to obtain a real memory candidate,
     // and CLAUDE.md forbids duplicating the factory.
-    pub(in crate::state) fn state() -> (TempDir, Arc<State>) {
+    pub(crate) fn state() -> (TempDir, Arc<State>) {
         let root = TempDir::new().unwrap();
         let base = root.path().join("impulse-test");
         std::fs::create_dir_all(base.join(".impulse")).unwrap();
@@ -2800,7 +2800,7 @@ pub(in crate::state) mod tests {
             .unwrap()
     }
 
-    pub(in crate::state) fn accept_run(state: &State, suffix: &str) -> GovernedTaskRun {
+    pub(crate) fn accept_run(state: &State, suffix: &str) -> GovernedTaskRun {
         let registered = state
             .register_governed_task(registration(state, &format!("register-{suffix}")))
             .unwrap();

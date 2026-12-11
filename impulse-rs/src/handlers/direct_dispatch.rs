@@ -608,6 +608,20 @@ where
                 .await
                 .context("Failed to handle ion-verify command")?;
         }
+        Commands::MemoryReview {
+            action:
+                crate::cli::MemoryReviewCommands::List {
+                    project_id,
+                    all,
+                    json,
+                },
+        } => {
+            handlers::memory_review::handle_list_direct(&state, project_id, all, json)
+                .context("Failed to read the memory review queue")?;
+        }
+        Commands::MemoryReview { .. } => {
+            anyhow::bail!(handlers::memory_review::DECISIONS_NEED_DAEMON);
+        }
         Commands::GovernedClaim { .. }
         | Commands::GovernedVerify { .. }
         | Commands::GovernedReview { .. }

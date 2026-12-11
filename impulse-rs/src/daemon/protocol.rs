@@ -148,6 +148,16 @@ pub enum DaemonRequest {
     DiscardGovernedStagedWorktree {
         request: impulse_ops::governed_wiring::GovernedStagedWorktreeDiscardRequest,
     },
+    /// Read the accepted-run memory review queue with the ledger revision a
+    /// decision must name (ADR-0020). Read-only; open to every connection.
+    ListMemoryCandidates {
+        request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest,
+    },
+    /// Promote or dismiss one pending memory candidate (ADR-0020).
+    /// Operator-class only: a promotion writes durable project memory.
+    DecideMemoryCandidate {
+        request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest,
+    },
     /// Request AI coordination assistance via the Impulse Agent.
     /// When `insights` is provided, they are formatted into a structured
     /// cross-pane context block and prepended to the user prompt.
@@ -320,6 +330,8 @@ pub(crate) fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RunGovernedSupervisorReview { .. } => "RunGovernedSupervisorReview",
         DaemonRequest::PromoteGovernedOutcome { .. } => "PromoteGovernedOutcome",
         DaemonRequest::DiscardGovernedStagedWorktree { .. } => "DiscardGovernedStagedWorktree",
+        DaemonRequest::ListMemoryCandidates { .. } => "ListMemoryCandidates",
+        DaemonRequest::DecideMemoryCandidate { .. } => "DecideMemoryCandidate",
         DaemonRequest::AgentAssist { .. } => "AgentAssist",
         DaemonRequest::GuardEvaluate { .. } => "GuardEvaluate",
         DaemonRequest::GuardList => "GuardList",
@@ -346,7 +358,7 @@ mod tests {
     // ── PROTOCOL_VERSION ───────────────────────────────────────────────
 
     #[test]
-    fn test_protocol_version_is_nine() {
+    fn test_protocol_version_is_ten() {
         // v7 (ADR-0018) adds PresentOperatorCapability and the operator-class
         // requirement on RecordOperatorDecision. v8 (ADR-0019) adds the
         // staged-worktree world scope: the MaterializeStagedWorktree /
@@ -355,8 +367,9 @@ mod tests {
         // PromoteGovernedOutcome, DiscardGovernedStagedWorktree, staged
         // materialization inside RegisterGovernedTask, and the flattened
         // producer acknowledgements carrying `replayed` plus a reservation's
-        // `pending_rerun_reason`.
-        assert_eq!(PROTOCOL_VERSION, 9);
+        // `pending_rerun_reason`. v10 (ADR-0020) adds ListMemoryCandidates and
+        // the operator-class DecideMemoryCandidate.
+        assert_eq!(PROTOCOL_VERSION, 10);
     }
 
     #[test]
@@ -1094,7 +1107,7 @@ mod tests {
     /// Number of `DaemonRequest` variants. `request_type_name` is an exhaustive
     /// match, so adding a variant fails to compile there; bump this and add the
     /// variant to `every_daemon_request` in the same change.
-    const DAEMON_REQUEST_VARIANT_COUNT: usize = 51;
+    const DAEMON_REQUEST_VARIANT_COUNT: usize = 53;
 
     fn wire_timestamp() -> chrono::DateTime<chrono::Utc> {
         "2026-10-23T12:34:56Z".parse().unwrap()
@@ -1391,6 +1404,38 @@ mod tests {
                         task_id: governed_task_id(),
                         expected_revision: 6,
                         reason: "rejected".into(),
+                    },
+                },
+            ),
+            (
+                "ListMemoryCandidates",
+                DaemonRequest::ListMemoryCandidates {
+                    request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {
+                        project_id: "demo".into(),
+                    },
+                },
+            ),
+            (
+                "DecideMemoryCandidate",
+                DaemonRequest::DecideMemoryCandidate {
+                    request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest {
+                        decision: impulse_ops::memory_wiring::MemoryCandidateDecisionInput {
+                            request_id: governed_request_id("request-memory"),
+                            project_id: "demo".into(),
+                            candidate_id:
+                                impulse_ops::memory_candidate::MemoryCandidateId::try_new(format!(
+                                    "memory-candidate-{}",
+                                    "a".repeat(64)
+                                ))
+                                .unwrap(),
+                            decision:
+                                impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Promote,
+                            actor: gt::GovernedActor {
+                                kind: gt::GovernedActorKind::Operator,
+                                id: "operator".into(),
+                            },
+                            expected_ledger_revision: 0,
+                        },
                     },
                 },
             ),

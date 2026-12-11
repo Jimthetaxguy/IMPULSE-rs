@@ -136,7 +136,7 @@ Shared files that need explicit ownership include `Cargo.toml`, `Cargo.lock`, `A
 - **Desktop** — Dioxus cockpit with an xterm.js bridge, backed by daemon and runtime state. It does not own a second policy store. Tauri-shaped command and event code is compatibility-only.
 - **ratatui TUI** — terminal-native operator surface.
 
-**IPC.** `PROTOCOL_VERSION` is 9 (`impulse_ops::DAEMON_PROTOCOL_VERSION`). The daemon speaks JSON lines on a Unix socket. Full spec: [`docs/IPC-PROTOCOL.md`](docs/IPC-PROTOCOL.md). Groups used by agents:
+**IPC.** `PROTOCOL_VERSION` is 10 (`impulse_ops::DAEMON_PROTOCOL_VERSION`). The daemon speaks JSON lines on a Unix socket. Full spec: [`docs/IPC-PROTOCOL.md`](docs/IPC-PROTOCOL.md). Groups used by agents:
 
 | Group | Endpoints | Purpose |
 |-------|-----------|---------|
@@ -145,6 +145,7 @@ Shared files that need explicit ownership include `Cargo.toml`, `Cargo.lock`, `A
 | Delegation | `RegisterDelegation`, `CompleteDelegation`, `ListDelegations` | Cross-agent delegation tracking |
 | Conflict resolution | `GetConflictHistory`, `ClearResolvedConflicts` | File-conflict history |
 | Agent pool | `GetAgentPool` | Sessions grouped by role |
+| Memory review | `ListMemoryCandidates`, `DecideMemoryCandidate` | Review queue and operator-only promote or dismiss (ADR-0020) |
 | Governed tasks | `RegisterGovernedTask`, `GetGovernedTask`, `ListGovernedTasks`, `MutateGovernedTask`, `SubmitGovernedClaim`, `RunGovernedVerification`, `RunGovernedSupervisorReview`, `PromoteGovernedOutcome`, `DiscardGovernedStagedWorktree` | Revisioned task state, profiled producers, staged-worktree promotion and discard, operator acceptance |
 
 Assist responses use `AgentAssistResult` (`recommendations`, `pane_summaries`). Review, analyze, and summarize use `AgentSpecializedResult`.
@@ -155,7 +156,7 @@ Assist responses use `AgentAssistResult` (`recommendations`, `pane_summaries`). 
 
 `PRODUCER_RESERVATIONS.json` wraps verification, Supervisor review, and staged-worktree promotion. The side effect and its receipt persist inside one `with_reservation` closure. Interrupted attempts reconcile to `NeedsRerun`. A panic leaves the entry open. The journal does not roll back arbitrary effects. See `impulse-rs/src/daemon/governed_wiring.rs` and `impulse-rs/src/state/producer_reservation.rs`.
 
-ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, and `GENOME_PROJECTION.md`. Its daemon decision endpoint, Dioxus Memory Promote/Dismiss controls, and Ion memory integration are still deferred. `GENOME.md` stays hand-curated. ADR-0020 is recorded as `review`. Those controls are separate from the live ADR-0019 staged-worktree Promote and Discard actions. Source pointers: [`docs/spec/RUST-CANONICAL-CONTRACT.md`](docs/spec/RUST-CANONICAL-CONTRACT.md).
+ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, and `GENOME_PROJECTION.md`. Protocol v10 wires the operator-class `DecideMemoryCandidate` endpoint and the read-only `ListMemoryCandidates` queue (`src/daemon/memory_wiring.rs`, CLI `impulse-rs memory-review`); a promotion reindexes promoted records, which Ion's `memory_search` reads under scope `promoted`. Dioxus Memory Promote/Dismiss controls are still deferred. `GENOME.md` stays hand-curated. ADR-0020 is recorded as `review`. Those controls are separate from the live ADR-0019 staged-worktree Promote and Discard actions. Source pointers: [`docs/spec/RUST-CANONICAL-CONTRACT.md`](docs/spec/RUST-CANONICAL-CONTRACT.md).
 
 **`.impulse/` files.** `impulse-rs init` gitignores runtime state and leaves durable project inputs committable (`REPO_RUNTIME_GITIGNORE_ENTRIES` in `impulse-rs/src/handlers/config.rs`). It does not add a blanket `.impulse/` rule.
 

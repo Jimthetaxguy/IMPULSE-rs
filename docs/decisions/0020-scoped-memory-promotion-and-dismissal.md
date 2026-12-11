@@ -27,6 +27,13 @@ The daemon endpoint, the Dioxus Memory view's Promote/Dismiss controls, and the 
 tool are deliberately **not** in this decision's implementation. They are handoffs, specified here
 so the lanes that build them do not have to reopen these questions.
 
+**2026-12-11 handoff update.** The daemon endpoint is wired at protocol v10 (lane
+`claude/memory-review-endpoint-20261211`): `DecideMemoryCandidate` is gated as rule 19 requires, a
+read-only `ListMemoryCandidates` serves the review queue, `impulse-rs memory-review list|promote|dismiss`
+drives both, and a promotion that leaves the retrieval index dirty reindexes promoted records so the
+Ion `memory_search` tool's new `promoted` scope can find them. The Dioxus Promote/Dismiss controls
+remain a handoff.
+
 ## Context
 
 ADR-0013 stopped one step short on purpose. An accepted governed run projects exactly one

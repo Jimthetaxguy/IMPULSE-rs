@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-//! Socket-level proof for the ADR-0019 staged endpoints (protocol v9).
+//! Socket-level proof for the ADR-0019 staged endpoints (protocol v9) and the
+//! ADR-0020 memory review endpoints (protocol v10).
 //!
 //! The in-process handler tests in `src/daemon/governed_wiring.rs` cover the
 //! producer outcomes. What can only be proven against a real daemon is the
@@ -476,5 +477,83 @@ async fn a_materialization_failure_reaches_the_operator_with_its_recovery_text()
             .unwrap()
             .is_none(),
         "a failed materialization still records no task"
+    );
+}
+
+// ── ADR-0020 memory review (protocol v10) ───────────────────────────────────
+
+fn memory_decision(
+    project_id: &str,
+    request: &str,
+) -> impulse_ops::memory_wiring::MemoryCandidateDecisionInput {
+    impulse_ops::memory_wiring::MemoryCandidateDecisionInput {
+        request_id: request_id(request),
+        project_id: project_id.to_string(),
+        candidate_id: impulse_ops::memory_candidate::MemoryCandidateId::try_new(format!(
+            "memory-candidate-{}",
+            "a".repeat(64)
+        ))
+        .unwrap(),
+        decision: impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Promote,
+        actor: impulse_ops::governed_task::GovernedActor {
+            kind: impulse_ops::governed_task::GovernedActorKind::Operator,
+            id: "operator".to_string(),
+        },
+        expected_ledger_revision: 0,
+    }
+}
+
+#[tokio::test]
+async fn a_builder_socket_can_read_the_memory_queue_but_not_decide_it() {
+    let (repo, project_id, _oid) = init_project();
+    let (_daemon, socket) = start_daemon(repo.path());
+    let client = DaemonClient::new(socket.clone());
+
+    let mut responses = raw_exchange(
+        &socket,
+        vec![
+            DaemonRequest::ListMemoryCandidates {
+                request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {
+                    project_id: project_id.clone(),
+                },
+            },
+            DaemonRequest::DecideMemoryCandidate {
+                request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest {
+                    decision: memory_decision(&project_id, "builder-promote-memory"),
+                },
+            },
+        ],
+    )
+    .await
+    .into_iter();
+
+    let snapshot: impulse_ops::memory_wiring::MemoryCandidateReviewSnapshot =
+        ok_from_response(responses.next().unwrap());
+    assert_eq!(snapshot.project_id, project_id);
+    assert!(snapshot.candidates.is_empty());
+
+    let refused = responses.next().unwrap();
+    let message = error_message(&refused);
+    assert!(
+        message.contains("operator-class connection"),
+        "got: {message}"
+    );
+    assert!(message.contains("DecideMemoryCandidate"));
+
+    // The operator client presents the capability, passes the gate and reaches
+    // the state layer, which then refuses an unknown candidate on its merits.
+    let error = client
+        .decide_memory_candidate(memory_decision(&project_id, "operator-promote-memory"))
+        .await
+        .expect_err("there is no such candidate");
+    let message = format!("{error:#}");
+    assert!(
+        !message.contains("operator-class connection"),
+        "got: {message}"
+    );
+    assert!(message.contains("was not found"), "got: {message}");
+    assert!(
+        !repo.path().join(".impulse").join("MEMORY.jsonl").exists(),
+        "a refused decision writes no memory"
     );
 }

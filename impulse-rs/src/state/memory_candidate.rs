@@ -19,7 +19,7 @@ use impulse_ops::memory_candidate::{
 };
 use impulse_ops::memory_wiring::{
     MemoryCandidateDecision, MemoryCandidateDecisionInput, MemoryCandidateDecisionKind,
-    MemoryCandidateDecisionOutcome,
+    MemoryCandidateDecisionOutcome, MemoryCandidateReviewSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -506,6 +506,38 @@ impl State {
         candidates.sort_by(|left, right| right.staged_at.cmp(&left.staged_at));
         Ok(candidates)
     }
+
+    /// The review queue plus the ledger revision a decision must name, read as
+    /// one consistent pair (ADR-0020).
+    ///
+    /// Read from disk rather than this process's copy: a decision is checked
+    /// against the ledger on disk, so a revision from a stale copy would be
+    /// refused as a conflict. The ledger is one atomically written file, so a
+    /// single read already pairs the revision with the candidates it covers,
+    /// and no storage lock is taken (a lock would create `.impulse/` in a
+    /// project that has none).
+    pub fn memory_candidate_review_snapshot(
+        &self,
+        project_id: &str,
+    ) -> Result<MemoryCandidateReviewSnapshot> {
+        // Same project boundary as `list_accepted_run_memory_candidates`.
+        let _ = self.list_governed_tasks(project_id)?;
+        let on_disk = MemoryCandidateLedger::load(self.storage())?;
+        let mut candidates = on_disk
+            .candidates
+            .values()
+            .filter(|candidate| candidate.project_id == project_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| right.staged_at.cmp(&left.staged_at));
+        Ok(MemoryCandidateReviewSnapshot {
+            project_id: project_id.to_string(),
+            ledger_revision: on_disk.revision,
+            candidates,
+            promoted_record_count: self.list_promoted_memory_records()?.len(),
+            retrieval_index_dirty: self.memory_retrieval_index_is_dirty()?,
+        })
+    }
 }
 
 impl State {
@@ -806,13 +838,29 @@ impl State {
     /// Only projected records are passed to the indexer, so a pending or
     /// dismissed candidate can never enter the index (ADR-0013 rule 9). Returns
     /// how many records were indexed.
+    ///
+    /// The promoted-memory log lock is held from the record snapshot through
+    /// the clean stamp. A decision takes the same lock to commit, so no
+    /// promotion can land between the snapshot and the stamp: otherwise an
+    /// older reindex could stamp the marker clean over a newer, unindexed
+    /// projection, and concurrent reindexes would collide on the retrieval
+    /// index lock.
     pub fn index_promoted_memory_records(&self, now: &str) -> Result<usize> {
-        let records = self.list_promoted_memory_records()?;
+        let log = self
+            .memory_log
+            .lock()
+            .map_err(|error| anyhow::anyhow!("promoted memory log lock poisoned: {error}"))?;
+        let records = log
+            .projected_records()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let indexed = crate::retrieval::index_promoted_memory(self.storage().base_path(), &records)
             .context("Failed to index promoted memory records")?;
         let borrowed = records.iter().collect::<Vec<_>>();
         let digest = super::memory_record::projection_digest(&render_projection(&borrowed));
         super::memory_record::stamp_indexed(self.storage(), &digest, now)?;
+        drop(log);
         Ok(indexed)
     }
 
@@ -1317,6 +1365,143 @@ pub(in crate::state) mod tests {
             )
             .unwrap();
         assert_eq!(outcome.decision.resulting_ledger_revision, 8);
+    }
+
+    #[test]
+    fn test_memory_candidate_review_snapshot_pairs_queue_with_current_revision() {
+        let (_root, state, candidate_id) = state_with_candidate();
+        let project_id = state.governed_project_id();
+
+        let before = state.memory_candidate_review_snapshot(&project_id).unwrap();
+        assert_eq!(before.ledger_revision, 0);
+        assert_eq!(before.pending().count(), 1);
+        assert_eq!(before.promoted_record_count, 0);
+        assert!(!before.retrieval_index_dirty);
+
+        // The revision the snapshot hands out is the one a decision accepts.
+        state
+            .decide_memory_candidate(
+                with_project(
+                    promote(&candidate_id, "decide-1", before.ledger_revision),
+                    &state,
+                ),
+                OperatorAuthentication::CapabilityAuthenticated,
+                "2026-09-12T10:00:00Z",
+            )
+            .unwrap();
+
+        let after = state.memory_candidate_review_snapshot(&project_id).unwrap();
+        assert_eq!(after.ledger_revision, 1);
+        assert_eq!(after.pending().count(), 0);
+        assert_eq!(after.candidates.len(), 1);
+        assert_eq!(after.promoted_record_count, 1);
+        assert!(after.retrieval_index_dirty);
+    }
+
+    /// Concurrent promote-then-reindex calls must leave the marker matching the
+    /// newest projection, with no reindex colliding on the retrieval index
+    /// lock. This guards the end state; the snapshot-to-stamp window itself is
+    /// closed structurally by holding the memory log lock across it.
+    #[test]
+    fn test_concurrent_promotions_with_reindex_leave_the_index_current() {
+        let (_root, state) = state();
+        for suffix in ["one", "two", "three", "four"] {
+            accept_run(&state, suffix);
+        }
+        let project_id = state.governed_project_id();
+        let candidates = state
+            .list_accepted_run_memory_candidates(&project_id)
+            .unwrap();
+        assert_eq!(candidates.len(), 4);
+
+        let handles = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let state = state.clone();
+                let project_id = project_id.clone();
+                std::thread::spawn(move || {
+                    // Retry on a revision conflict with the other threads,
+                    // as an operator would after re-reading the queue.
+                    for attempt in 0..50 {
+                        let revision = state
+                            .memory_candidate_review_snapshot(&project_id)
+                            .unwrap()
+                            .ledger_revision;
+                        let mut input = promote(
+                            &candidate.id,
+                            &format!("decide-{index}-{attempt}"),
+                            revision,
+                        );
+                        input.project_id = project_id.clone();
+                        match state.decide_memory_candidate(
+                            input,
+                            OperatorAuthentication::CapabilityAuthenticated,
+                            "2026-12-11T10:00:00Z",
+                        ) {
+                            Ok(_) => {
+                                state
+                                    .index_promoted_memory_records("2026-12-11T10:00:01Z")
+                                    .expect("a reindex must not collide with another");
+                                return;
+                            }
+                            Err(error) if format!("{error:#}").contains("revision") => continue,
+                            Err(error) => panic!("unexpected decision error: {error:#}"),
+                        }
+                    }
+                    panic!("candidate {index} never committed");
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let records = state.list_promoted_memory_records().unwrap();
+        assert_eq!(records.len(), 4);
+        let borrowed = records.iter().collect::<Vec<_>>();
+        let current = super::super::memory_record::projection_digest(&render_projection(&borrowed));
+        let marker = super::super::memory_record::read_index_marker(state.storage())
+            .unwrap()
+            .expect("the reindex stamps a marker");
+        assert_eq!(marker.projection_digest, current);
+        assert_eq!(marker.indexed_digest.as_deref(), Some(current.as_str()));
+        assert!(!state.memory_retrieval_index_is_dirty().unwrap());
+    }
+
+    /// A revision written by another process is what the snapshot reports,
+    /// so a decision planned from it is not refused as a conflict.
+    #[test]
+    fn test_memory_candidate_review_snapshot_reads_revision_from_disk() {
+        let (_root, state, candidate_id) = state_with_candidate();
+        let ledger_path = state.storage().path(MEMORY_CANDIDATES_FILE);
+        let mut on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+        on_disk["revision"] = serde_json::json!(4);
+        std::fs::write(&ledger_path, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+        let snapshot = state
+            .memory_candidate_review_snapshot(&state.governed_project_id())
+            .unwrap();
+        assert_eq!(snapshot.ledger_revision, 4);
+        state
+            .decide_memory_candidate(
+                with_project(
+                    promote(&candidate_id, "decide-1", snapshot.ledger_revision),
+                    &state,
+                ),
+                OperatorAuthentication::CapabilityAuthenticated,
+                "2026-09-12T10:00:00Z",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_memory_candidate_review_snapshot_wrong_project_is_refused() {
+        let (_root, state, _candidate_id) = state_with_candidate();
+        assert!(state
+            .memory_candidate_review_snapshot("not-this-project")
+            .is_err());
     }
 
     #[test]

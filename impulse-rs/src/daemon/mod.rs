@@ -13,6 +13,7 @@
 pub mod actor_provenance;
 pub mod governed_wiring;
 pub mod handlers;
+pub mod memory_wiring;
 pub mod protocol;
 
 // Re-export protocol types so existing `crate::daemon::DaemonRequest` paths keep working.
