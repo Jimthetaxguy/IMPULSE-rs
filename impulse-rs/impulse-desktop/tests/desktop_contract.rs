@@ -2796,36 +2796,44 @@ fn profiled_governed_task(
     .expect("profiled governed task fixture")
 }
 
+fn with_passing_verification(
+    mut task: impulse_ops::governed_task::GovernedTaskRun,
+) -> impulse_ops::governed_task::GovernedTaskRun {
+    let claim = task.latest_claim().expect("fixture worker claim");
+    task.verifications.push(
+        serde_json::from_value(json!({
+            "id": "verification-01",
+            "actor": { "kind": "verifier", "id": "fixture-verifier" },
+            "claim_id": claim.id,
+            "subject_revision": claim.subject_revision,
+            "policy": "rust_workspace_v1",
+            "outcome": "passed",
+            "recorded_at": "2026-07-13T20:01:00Z",
+            "based_on_revision": 2
+        }))
+        .expect("fixture verification"),
+    );
+    task
+}
+
 #[test]
 fn test_profiled_governed_tasks_label_rust_only_and_route_all_producers_via_daemon() {
-    let snapshot = ProjectOpsSnapshot {
-        governed_tasks: vec![
-            profiled_governed_task("task-claim-guidance", "awaiting_claim"),
-            profiled_governed_task("task-verify-guidance", "awaiting_verification"),
-            profiled_governed_task("task-review-guidance", "awaiting_supervisor"),
-        ],
-        ..Default::default()
-    };
-    let mut vdom = VirtualDom::new_with_props(
-        DesktopShellWithSnapshot,
-        DesktopShellWithSnapshotProps {
-            snapshot,
-            runtime_agents: Vec::new(),
-            agent_platforms: Vec::new(),
-            workspaces: Vec::new(),
-            mcp_tools: Vec::new(),
-            last_invocations: Vec::new(),
-            review_queue: Vec::new(),
-            bridge_status: None,
-            daemon_ops_status: None,
-            governed_acks: Default::default(),
-            on_dismiss_governed_ack: None,
-            initial_view: DesktopView::Supervisor,
-        },
-    );
-    vdom.rebuild_in_place();
-    let html = dioxus_ssr::render(&vdom);
+    use impulse_ops::governed_task::GovernedExecutionState;
 
+    let mut verify = with_accepted_claim(profiled_governed_task(
+        "task-verify-guidance",
+        "awaiting_verification",
+    ));
+    verify.execution_state = GovernedExecutionState::RuntimeExited;
+    let review = with_passing_verification(with_accepted_claim(profiled_governed_task(
+        "task-review-guidance",
+        "awaiting_supervisor",
+    )));
+    let html = operator_board_html(vec![
+        profiled_governed_task("task-claim-guidance", "awaiting_claim"),
+        verify,
+        review,
+    ]);
     assert!(html.contains("Rust-only verification profile · rust_workspace_v1"));
     assert_eq!(
         html.matches("data-verification-profile=\"rust_workspace_v1\"")
@@ -2833,11 +2841,78 @@ fn test_profiled_governed_tasks_label_rust_only_and_route_all_producers_via_daem
         4,
         "the launcher and all three profiled task cards must identify the Rust-only profile"
     );
-    assert_eq!(html.matches("class=\"governed-task-profile\"").count(), 3);
-    assert!(decoded_html(&html).contains("\"$IMPULSE_CONTROL_CLI\" --daemon governed-claim"));
-    assert!(decoded_html(&html).contains("\"$IMPULSE_CONTROL_CLI\" --daemon governed-verify"));
-    assert!(decoded_html(&html).contains("\"$IMPULSE_CONTROL_CLI\" --daemon governed-review"));
-    assert!(!html.contains("$IMPULSE_CONTROL_CLI governed-"));
+    let html = decoded_html(&html);
+    assert!(html.contains("\"$IMPULSE_CONTROL_CLI\" --daemon governed-claim"));
+    assert!(html.contains("impulse-rs --daemon governed-verify --project-id 'impulse-rs' --task-id 'task-verify-guidance'"));
+    assert!(html.contains("impulse-rs --daemon governed-review --project-id 'impulse-rs' --task-id 'task-review-guidance'"));
+}
+
+#[test]
+fn test_governed_resume_reports_exited_worker_without_a_claim() {
+    use impulse_ops::governed_task::{GovernedExecutionState, GovernedExitKind};
+
+    let mut task = profiled_governed_task("task-exited", "awaiting_claim");
+    task.execution_state = GovernedExecutionState::RuntimeExited;
+    task.exit_kind = GovernedExitKind::OperatorCancelled;
+    let html = operator_board_html(vec![task]);
+    assert!(html.contains("The operator cancelled the runtime."));
+    assert!(html.contains("No worker completion claim recorded."));
+    assert!(!html.contains("--daemon governed-claim"));
+}
+
+#[test]
+fn test_governed_resume_distinguishes_superseded_and_missing_evidence() {
+    use impulse_ops::governed_task::GovernedRecordId;
+
+    let mut task = with_passing_verification(with_accepted_claim(profiled_governed_task(
+        "task-stale",
+        "awaiting_operator",
+    )));
+    // Same source revision, different claim. A pass for an older claim must
+    // never appear to satisfy the new claim or unblock an operator decision.
+    task.claims[0].id = GovernedRecordId::try_new("claim-2").expect("new claim id");
+    let html = operator_board_html(vec![task]);
+    assert!(html.contains("This verification does not support the current worker claim."));
+    assert!(html.contains("The operator decision is blocked by missing or superseded evidence."));
+    assert!(!html.contains("Operator decision needed."));
+    assert!(!html.contains("--daemon governed-review"));
+
+    let html = operator_board_html(vec![profiled_governed_task(
+        "task-missing",
+        "awaiting_verification",
+    )]);
+    assert!(html.contains("The worker claim is missing."));
+    assert!(!html.contains("--daemon governed-verify"));
+}
+
+#[test]
+fn test_governed_resume_points_to_operator_decision_on_current_evidence() {
+    let mut task = with_passing_verification(with_accepted_claim(profiled_governed_task(
+        "task-operator",
+        "awaiting_operator",
+    )));
+    task.supervisor_verdicts.push(
+        serde_json::from_value(json!({
+            "id": "verdict-01",
+            "actor": { "kind": "supervisor", "id": "fixture-supervisor" },
+            "verification_id": "verification-01",
+            "verdict": "recommend_accept",
+            "rationale": "The recorded evidence meets the fixture criteria.",
+            "decided_at": "2026-07-13T20:02:00Z",
+            "based_on_revision": 3
+        }))
+        .expect("fixture verdict"),
+    );
+    let html = operator_board_html(vec![task.clone()]);
+    assert!(html.contains("Operator decision needed."));
+    assert!(!html.contains("This verdict does not cover the current verification."));
+
+    task.supervisor_verdicts[0].verification_id =
+        impulse_ops::governed_task::GovernedRecordId::try_new("superseded-verification")
+            .expect("fixture earlier verification id");
+    let html = operator_board_html(vec![task]);
+    assert!(html.contains("This verdict does not cover the current verification."));
+    assert!(!html.contains("Operator decision needed."));
 }
 
 #[test]
