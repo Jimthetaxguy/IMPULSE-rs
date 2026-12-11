@@ -316,6 +316,10 @@ cargo fmt --all -- --check
 
 ## License
 
-This repository is public, but release licensing is not yet coherent: Cargo manifests declare
-MIT while [`impulse-rs/LICENSE`](impulse-rs/LICENSE) contains Apache-2.0. Treat licensing as an
-explicit pre-release decision; this draft PR does not silently choose or rewrite the license.
+Licensed under the [Apache License, Version 2.0](LICENSE). Every Cargo manifest declares
+`license = "Apache-2.0"`, and [`impulse-rs/NOTICE`](impulse-rs/NOTICE) carries the attribution
+notice. Vendored third-party assets keep their own licenses (for example, xterm.js under
+`impulse-rs/impulse-desktop/assets/vendor/xterm/` is MIT).
+
+Unless you state otherwise, any contribution you intentionally submit for inclusion in this
+repository is licensed under Apache-2.0, as section 5 of the license describes.

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Pure harness-owned per-step model selection policy"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/Jimthetaxguy/IMPULSE-rs"
 
 [dependencies]
