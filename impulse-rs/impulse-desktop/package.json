@@ -1,6 +1,7 @@
 {
   "name": "impulse-desktop-visual-smoke",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "vendor:xterm": "node scripts/vendor_xterm_assets.mjs",

@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.82"
 description = "Dioxus cockpit and typed desktop-host contracts for Impulse"
 authors = ["Impulse Maintainers"]
-license = "MIT"
+license = "Apache-2.0"
 
 [lib]
 name = "impulse_desktop"
