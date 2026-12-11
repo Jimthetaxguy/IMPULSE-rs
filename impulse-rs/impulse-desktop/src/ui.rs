@@ -4,10 +4,12 @@ use dioxus::prelude::*;
 use impulse_ops::{
     agent_registry::AgentPlatformInfo,
     governed_task::{
-        GovernedActor, GovernedActorKind, GovernedPromotion, GovernedPromotionOutcome,
-        GovernedRequestId, GovernedReviewState, GovernedTaskMutation, GovernedTaskMutationRequest,
-        GovernedTaskRun, GovernedVerificationProfile, OperatorDecisionInput, OperatorDecisionKind,
-        PromotionBlockedReason, SupervisorVerdictInput, SupervisorVerdictKind,
+        GovernedActor, GovernedActorKind, GovernedExecutionState, GovernedExitKind,
+        GovernedPromotion, GovernedPromotionOutcome, GovernedRequestId, GovernedReviewState,
+        GovernedTaskMutation, GovernedTaskMutationRequest, GovernedTaskRun,
+        GovernedVerificationOutcome, GovernedVerificationProfile, OperatorDecisionInput,
+        OperatorDecisionKind, PromotionBlockedReason, SupervisorVerdictInput,
+        SupervisorVerdictKind,
     },
     governed_wiring::{
         governed_outcome_is_promotable, staged_worktree_is_discardable,
@@ -1925,6 +1927,76 @@ fn OperatorBoard(
     }
 }
 
+fn governed_next_action(
+    task: &GovernedTaskRun,
+    verification_is_current: bool,
+    ready_for_decision: bool,
+    promote_enabled: bool,
+    discard_enabled: bool,
+) -> (&'static str, Option<&'static str>) {
+    use GovernedReviewState::*;
+
+    let profiled = task.verification_profile.is_some();
+    match task.review_state {
+        AwaitingClaim | ChangesRequested => match task.execution_state {
+            GovernedExecutionState::Registered => ("Wait for the runtime to start.", None),
+            GovernedExecutionState::LaunchFailed => (
+                "Inspect the launch failure, then start a new governed run if work is still needed.",
+                None,
+            ),
+            GovernedExecutionState::RuntimeExited if task.exit_kind == GovernedExitKind::OperatorCancelled => (
+                "The operator cancelled the runtime. Inspect any recorded work and start a new governed run if needed.",
+                None,
+            ),
+            GovernedExecutionState::RuntimeExited => (
+                "The runtime exited. Inspect the recorded work and start a new governed run if more work is needed.",
+                None,
+            ),
+            GovernedExecutionState::Running if task.world_scope.requires_staged_worktree()
+                && task.active_staged_worktree().is_none() => (
+                    "Inspect the missing staged worktree before continuing this task.",
+                    None,
+                ),
+            GovernedExecutionState::Running if profiled => (
+                "Return to the governed terminal. Submit a claim when the work is ready.",
+                Some("governed-claim"),
+            ),
+            GovernedExecutionState::Running => ("Return to the worker and obtain a completion claim.", None),
+        },
+        AwaitingVerification if task.latest_claim().is_none() => (
+            "The worker claim is missing. Refresh the project snapshot and inspect the task record before proceeding.",
+            None,
+        ),
+        AwaitingVerification if profiled => (
+            "Run verification for the current worker claim.",
+            Some("governed-verify"),
+        ),
+        AwaitingVerification => ("Ask the verifier to verify the current worker claim.", None),
+        VerificationFailed | AwaitingSupervisor if !verification_is_current => (
+            "Verification for the current claim is missing. Refresh the project snapshot and inspect the task record before proceeding.",
+            None,
+        ),
+        VerificationFailed | AwaitingSupervisor if profiled => (
+            "Run Supervisor review on the recorded verification.",
+            Some("governed-review"),
+        ),
+        VerificationFailed => ("Review the failed evidence, then request changes or escalate.", None),
+        AwaitingSupervisor => ("Review the evidence and record a Supervisor verdict below.", None),
+        AwaitingOperator if ready_for_decision => (
+            "Operator decision needed. Review the evidence, enter a rationale, then choose Approve or Reject.",
+            None,
+        ),
+        AwaitingOperator => (
+            "The operator decision is blocked by missing or superseded evidence. Refresh the project snapshot and inspect the task record.",
+            None,
+        ),
+        Escalated => ("Operator attention needed. Inspect the recorded evidence and decide whether to start a follow-up run.", None),
+        Accepted if promote_enabled => ("Review the staged outcome and promote it when ready.", None),
+        Accepted | Rejected if discard_enabled => ("Discard the staged worktree when you are done with it.", None),
+        Accepted | Rejected => ("The operator decision is recorded.", None),
+    }
+}
+
 #[component]
 fn GovernedTaskCard(
     task: GovernedTaskRun,
@@ -1952,10 +2024,35 @@ fn GovernedTaskCard(
     let review_state = governed_review_state_label(task.review_state);
     let execution_state = format!("{:?}", task.execution_state).to_ascii_lowercase();
     let evidence_count = task.verifications.len();
-    let can_decide = !rationale().trim().is_empty();
     let latest_claim = task.latest_claim().cloned();
     let latest_verification = task.latest_verification().cloned();
     let latest_supervisor_verdict = task.latest_supervisor_verdict().cloned();
+    let verification_is_current = latest_verification
+        .as_ref()
+        .zip(latest_claim.as_ref())
+        .is_some_and(|(verification, claim)| {
+            verification.actor.kind == GovernedActorKind::Verifier
+                && verification.claim_id == claim.id
+                && verification.subject_revision == claim.subject_revision
+        });
+    let verdict_is_current = verification_is_current
+        && latest_supervisor_verdict
+            .as_ref()
+            .zip(latest_verification.as_ref())
+            .is_some_and(|(verdict, verification)| {
+                verdict.actor.kind == GovernedActorKind::Supervisor
+                    && verdict.verification_id == verification.id
+            });
+    let verification_passed = verification_is_current
+        && latest_verification
+            .as_ref()
+            .is_some_and(|record| record.outcome == GovernedVerificationOutcome::Passed);
+    let ready_for_decision = verdict_is_current
+        && verification_passed
+        && latest_supervisor_verdict
+            .as_ref()
+            .is_some_and(|record| record.verdict == SupervisorVerdictKind::RecommendAccept);
+    let can_record_rationale = !rationale().trim().is_empty();
     let verification_profile = task
         .verification_profile
         .map(governed_verification_profile_label);
@@ -1985,6 +2082,23 @@ fn GovernedTaskCard(
     let can_discard = discard_enabled && !discard_draft.trim().is_empty();
     let promote_task = task.clone();
     let discard_task = task.clone();
+    let (next_action, producer) = governed_next_action(
+        &task,
+        verification_is_current,
+        ready_for_decision,
+        promote_enabled,
+        discard_enabled,
+    );
+    let producer_command = producer.map(|command| {
+        if command == "governed-claim" {
+            return "\"$IMPULSE_CONTROL_CLI\" --daemon governed-claim --summary \"<completion summary>\"".to_string();
+        }
+        // Explicit coordinates let the operator continue from a separate
+        // shell even after the originating terminal has gone away.
+        let project = task.project_id.replace('\'', "'\\''");
+        let id = task.id.as_str().replace('\'', "'\\''");
+        format!("impulse-rs --daemon {command} --project-id '{project}' --task-id '{id}'")
+    });
 
     rsx! {
         article {
@@ -1997,6 +2111,18 @@ fn GovernedTaskCard(
             }
             p { "{task.runtime_id} · {task.agent_id} · revision {task.revision}" }
             p { class: "governed-task-meta", "execution {execution_state} · {evidence_count} verification record(s)" }
+            section { class: "governed-task-evidence", "aria-label": "Next action",
+                h4 { "Next action" }
+                div { class: "governed-evidence-block",
+                    p { class: "governed-evidence-copy", "{next_action}" }
+                    if let Some(command) = producer_command {
+                        if producer != Some("governed-claim") {
+                            p { class: "governed-evidence-copy", "Use a shell at the project root. For a custom daemon socket, pass --socket before the subcommand." }
+                        }
+                        code { "{command}" }
+                    }
+                }
+            }
             if let Some(profile) = verification_profile {
                 p {
                     class: "governed-task-profile",
@@ -2014,8 +2140,8 @@ fn GovernedTaskCard(
                     }
                 }
             }
-            section { class: "governed-task-evidence", "aria-label": "Current governed evidence",
-                h4 { "Current evidence" }
+            section { class: "governed-task-evidence", "aria-label": "Recorded governed evidence",
+                h4 { "Recorded evidence" }
                 if let Some(claim) = latest_claim.as_ref() {
                     div { class: "governed-evidence-block",
                         span { class: "governed-evidence-label", "Worker claim" }
@@ -2034,6 +2160,9 @@ fn GovernedTaskCard(
                 if let Some(verification) = latest_verification.as_ref() {
                     div { class: "governed-evidence-block",
                         span { class: "governed-evidence-label", "Verification" }
+                        if !verification_is_current {
+                            p { class: "governed-evidence-copy", "This verification does not support the current worker claim." }
+                        }
                         p { class: "governed-evidence-copy",
                             "{governed_verification_outcome_label(verification.outcome)} · policy {verification.policy}"
                         }
@@ -2076,6 +2205,9 @@ fn GovernedTaskCard(
                 if let Some(verdict) = latest_supervisor_verdict.as_ref() {
                     div { class: "governed-evidence-block",
                         span { class: "governed-evidence-label", "Supervisor judgment" }
+                        if !verdict_is_current {
+                            p { class: "governed-evidence-copy", "This verdict does not cover the current verification." }
+                        }
                         p { class: "governed-evidence-copy",
                             "{governed_supervisor_verdict_label(verdict.verdict)} · {verdict.rationale}"
                         }
@@ -2106,7 +2238,7 @@ fn GovernedTaskCard(
                     if task.review_state == GovernedReviewState::AwaitingSupervisor {
                         button {
                             class: "invoke-button",
-                            disabled: !can_decide,
+                            disabled: !can_record_rationale || !verification_passed,
                             onclick: move |_| {
                                 if let Some(request) = supervisor_mutation(
                                     &recommend_task,
@@ -2121,7 +2253,7 @@ fn GovernedTaskCard(
                     }
                     button {
                         class: "invoke-button secondary",
-                        disabled: !can_decide,
+                        disabled: !can_record_rationale || !verification_is_current,
                         onclick: move |_| {
                             if let Some(request) = supervisor_mutation(
                                 &changes_task,
@@ -2135,7 +2267,7 @@ fn GovernedTaskCard(
                     }
                     button {
                         class: "invoke-button secondary",
-                        disabled: !can_decide,
+                        disabled: !can_record_rationale || !verification_is_current,
                         onclick: move |_| {
                             if let Some(request) = supervisor_mutation(
                                 &escalate_task,
@@ -2149,38 +2281,11 @@ fn GovernedTaskCard(
                     }
                 }
             }
-            if task.verification_profile.is_some()
-                && matches!(
-                    task.review_state,
-                    GovernedReviewState::AwaitingClaim
-                        | GovernedReviewState::AwaitingVerification
-                        | GovernedReviewState::VerificationFailed
-                        | GovernedReviewState::AwaitingSupervisor
-                        | GovernedReviewState::ChangesRequested
-                )
-            {
-                div {
-                    class: "governed-producer-guidance",
-                    "data-source": "daemon_owned_producer",
-                    strong { "Daemon-owned evidence path" }
-                    if matches!(
-                        task.review_state,
-                        GovernedReviewState::AwaitingClaim | GovernedReviewState::ChangesRequested
-                    ) {
-                        code { "\"$IMPULSE_CONTROL_CLI\" --daemon governed-claim --summary \"<completion summary>\"" }
-                    } else if task.review_state == GovernedReviewState::AwaitingVerification {
-                        code { "\"$IMPULSE_CONTROL_CLI\" --daemon governed-verify" }
-                    } else {
-                        code { "\"$IMPULSE_CONTROL_CLI\" --daemon governed-review" }
-                    }
-                    p { "Run the command from the governed terminal. Impulse derives the actor, subject, evidence, and Supervisor verdict; this UI cannot compose them." }
-                }
-            }
             if task.review_state == GovernedReviewState::AwaitingOperator {
                 div { class: "review-actions governed-task-actions",
                     button {
                         class: "invoke-button",
-                        disabled: !can_decide,
+                        disabled: !can_record_rationale || !ready_for_decision,
                         onclick: move |_| {
                             if let Some(request) = operator_mutation(
                                 &approve_task,
@@ -2194,7 +2299,7 @@ fn GovernedTaskCard(
                     }
                     button {
                         class: "invoke-button secondary",
-                        disabled: !can_decide,
+                        disabled: !can_record_rationale || !ready_for_decision,
                         onclick: move |_| {
                             if let Some(request) = operator_mutation(
                                 &reject_task,
