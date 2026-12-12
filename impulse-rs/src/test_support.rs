@@ -293,6 +293,15 @@ pub(crate) fn assert_wire_names_match_str_api<T>(
     }
 }
 
+/// True when the tests run as root (uid 0), as they do in many sandboxes and
+/// containers. Root ignores file permission bits, so a test that forces an
+/// I/O failure with `chmod` gets no failure there. Such a test calls this
+/// and skips itself with a message instead of reporting a false failure.
+#[cfg(unix)]
+pub(crate) fn running_as_root() -> bool {
+    crate::daemon::actor_provenance::daemon_uid() == 0
+}
+
 #[cfg(test)]
 mod wire_vs_str_api_tests {
     use super::{assert_wire_names_match_str_api, wire_vs_str_api};

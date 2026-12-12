@@ -142,10 +142,7 @@ impl ModelFilter {
                         return false;
                     }
                 }
-                if self.latest_only && !m.is_latest {
-                    return false;
-                }
-                true
+                !self.latest_only || m.is_latest
             })
             .cloned()
             .collect()

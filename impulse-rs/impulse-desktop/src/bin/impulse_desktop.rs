@@ -1,12 +1,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dioxus::prelude::*;
 use impulse_desktop::daemon_ops::{attach_desktop_daemon_ops, DesktopDaemonOpsConfig};
 use impulse_desktop::desktop_host::desktop_config;
 use impulse_desktop::host_bridge::{
     channel_event_sink, install_live_host_context, LiveDesktopApp, LiveHostContext,
 };
 use impulse_desktop::host_commands::DesktopShellState;
+use impulse_desktop::launch_probe::use_launch_probe;
 use impulse_desktop::runtime::{DesktopEventSink, DesktopRuntime};
 use impulse_desktop::workspace::WorkspaceRegistry;
 use impulse_desktop::McpToolRegistry;
@@ -44,7 +46,17 @@ fn main() {
 
     dioxus::LaunchBuilder::desktop()
         .with_cfg(desktop_config())
-        .launch(LiveDesktopApp);
+        .launch(PackagedDesktopApp);
+}
+
+/// The live app plus the opt-in packaged-launch probe, which does nothing
+/// unless `IMPULSE_DESKTOP_LAUNCH_PROBE` is set (release smoke only).
+#[component]
+fn PackagedDesktopApp() -> Element {
+    use_launch_probe();
+    rsx! {
+        LiveDesktopApp {}
+    }
 }
 
 /// Resolve the `.impulse/` memory root: explicit `IMPULSE_HOME`, else

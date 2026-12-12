@@ -793,6 +793,28 @@ mod tests {
         (root, state)
     }
 
+    /// Makes every write of the reservation journal fail until
+    /// [`unblock_journal_writes`]: the journal's path becomes a non-empty
+    /// directory, so the rename at the end of `persist()` fails. This works
+    /// for every user. A read-only directory would not, because root ignores
+    /// permission bits and these tests would then fail in a root sandbox.
+    fn block_journal_writes(base: &std::path::Path) {
+        let journal = base.join(PRODUCER_RESERVATIONS_FILE);
+        if journal.exists() {
+            std::fs::rename(&journal, journal.with_extension("blocked")).unwrap();
+        }
+        std::fs::create_dir_all(journal.join("blocker")).unwrap();
+    }
+
+    fn unblock_journal_writes(base: &std::path::Path) {
+        let journal = base.join(PRODUCER_RESERVATIONS_FILE);
+        std::fs::remove_dir_all(&journal).unwrap();
+        let saved = journal.with_extension("blocked");
+        if saved.exists() {
+            std::fs::rename(&saved, &journal).unwrap();
+        }
+    }
+
     fn registration(state: &State, request_id: &str) -> GovernedTaskRegistration {
         let root = state.storage().base_path().parent().unwrap();
         GovernedTaskRegistration::builder(
@@ -1285,22 +1307,19 @@ mod tests {
         drop(state);
     }
 
-    /// Mirrors `ion_repl::history`'s unwritable-parent test: force the
-    /// journal's own directory read-only so the atomic write inside
-    /// `persist()` fails, and prove `reserve()` leaves no phantom open
+    /// Force the atomic write inside `persist()` to fail (see
+    /// [`block_journal_writes`]), and prove `reserve()` leaves no phantom open
     /// reservation behind — the exact regression this round of review
     /// caught (the ledger mutated in-memory before the fallible persist,
     /// with no rollback on failure).
     #[cfg(unix)]
     #[test]
     fn reserve_leaves_no_phantom_reservation_when_persist_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (root, state) = state();
         let task = registered_task(&state, "unwritable-reserve");
         let base = root.path().join("impulse-test").join(".impulse");
 
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+        block_journal_writes(&base);
         let result = state.reserve(
             &task.id,
             task.revision,
@@ -1308,7 +1327,7 @@ mod tests {
             ProducerKind::Verification,
         );
         // Restore before any assertion that could panic and skip cleanup.
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unblock_journal_writes(&base);
 
         assert!(result.is_err(), "reserve must surface the write failure");
         assert!(
@@ -1337,8 +1356,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn release_leaves_reservation_open_when_persist_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (root, state) = state();
         let task = registered_task(&state, "unwritable-release");
         let id = state
@@ -1351,9 +1368,9 @@ mod tests {
             .unwrap();
         let base = root.path().join("impulse-test").join(".impulse");
 
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+        block_journal_writes(&base);
         let result = state.release(&id, "receipt-1");
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unblock_journal_writes(&base);
 
         assert!(result.is_err(), "release must surface the write failure");
         assert!(
@@ -1461,7 +1478,7 @@ mod tests {
 
     /// The success path must not propagate a `release()` persist failure as
     /// if the durably-recorded side effect itself had failed. The closure
-    /// chmods the ledger directory read-only from *inside* itself, after
+    /// blocks journal writes from *inside* itself, after
     /// `reserve()` (which needed to succeed to get here) but before
     /// `with_reservation`'s own `release()` call runs — simulating a
     /// transient I/O failure landing exactly between a successful,
@@ -1469,8 +1486,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn with_reservation_reports_success_even_when_release_persist_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (root, state) = state();
         let task = registered_task(&state, "with-reservation-release-fails");
         let base = root.path().join("impulse-test").join(".impulse");
@@ -1483,14 +1498,13 @@ mod tests {
             &request_id("req-1"),
             ProducerKind::Verification,
             move || async move {
-                std::fs::set_permissions(&base_for_closure, std::fs::Permissions::from_mode(0o500))
-                    .unwrap();
+                block_journal_writes(&base_for_closure);
                 Ok((42, "receipt-42".to_string()))
             },
         )
         .await;
 
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        unblock_journal_writes(&base);
 
         assert_eq!(
             result.unwrap(),

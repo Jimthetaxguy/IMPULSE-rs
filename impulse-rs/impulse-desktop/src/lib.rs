@@ -12,6 +12,7 @@ pub mod daemon_ops;
 pub mod desktop_host;
 pub mod host_bridge;
 pub mod host_commands;
+pub mod launch_probe;
 pub mod mcp;
 pub mod native;
 pub mod runtime;

@@ -19,6 +19,15 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 pub type OutputCallback = Arc<dyn Fn(&[u8]) + Send + Sync + 'static>;
 pub type ExitCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// How a termination request obtained a confirmed child exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminationOutcome {
+    /// The exit was confirmed without a successful kill request.
+    AlreadyExited,
+    /// The exit was confirmed after a successful kill request.
+    KillRequested,
+}
+
 #[derive(Default, Clone)]
 pub struct TerminalCallbacks {
     pub output: Option<OutputCallback>,
@@ -442,15 +451,28 @@ impl TerminalBackend {
         self.kill_within(KILL_REAP_TIMEOUT)
     }
 
+    /// Terminate and reap using the same bound as [`Self::kill`], and report
+    /// whether a kill was requested before the exit was confirmed.
+    pub fn terminate(&self) -> Result<TerminationOutcome, Box<dyn std::error::Error>> {
+        self.terminate_within(KILL_REAP_TIMEOUT)
+    }
+
     /// [`Self::kill`] with an explicit reaping deadline; the test seam. The
     /// child lock is taken for each poll, not held while waiting, so
     /// `is_alive()` from a UI thread does not stall for the whole deadline.
     pub fn kill_within(&self, timeout: Duration) -> Result<(), Box<dyn std::error::Error>> {
+        self.terminate_within(timeout).map(|_| ())
+    }
+
+    fn terminate_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<TerminationOutcome, Box<dyn std::error::Error>> {
         {
             let mut child = self.child.lock();
             if child.try_wait()?.is_some() {
                 self.alive.store(false, Ordering::Relaxed);
-                return Ok(());
+                return Ok(TerminationOutcome::AlreadyExited);
             }
             if let Err(kill_error) = child.kill() {
                 // The child may have exited between `try_wait` and `kill`.
@@ -458,7 +480,7 @@ impl TerminalBackend {
                 // orphan.
                 if child.try_wait()?.is_some() {
                     self.alive.store(false, Ordering::Relaxed);
-                    return Ok(());
+                    return Ok(TerminationOutcome::AlreadyExited);
                 }
                 self.alive.store(true, Ordering::Relaxed);
                 return Err(Box::new(kill_error));
@@ -468,7 +490,7 @@ impl TerminalBackend {
         loop {
             if self.child.lock().try_wait()?.is_some() {
                 self.alive.store(false, Ordering::Relaxed);
-                return Ok(());
+                return Ok(TerminationOutcome::KillRequested);
             }
             if Instant::now() >= deadline {
                 return Err(format!(

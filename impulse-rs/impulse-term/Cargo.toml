@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Framework-neutral PTY and terminal-context core for Impulse"
 authors = ["Impulse Maintainers"]
-license = "MIT"
+license = "Apache-2.0"
 
 [features]
 default = ["egui"]

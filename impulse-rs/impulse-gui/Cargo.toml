@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.82"
 description = "Legacy frozen egui workbench for Impulse compile maintenance"
 authors = ["Impulse Maintainers"]
-license = "MIT"
+license = "Apache-2.0"
 
 [workspace]
 
