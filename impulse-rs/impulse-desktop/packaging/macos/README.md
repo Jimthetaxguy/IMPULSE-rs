@@ -8,6 +8,8 @@ Bundle metadata and the icon for the Dioxus cockpit `.app`. They moved here from
   `Impulse.app/Contents/Info.plist`. The bundle identifier `com.impulse.ai` is carried over from
   the legacy bundle; change it here before the first Developer ID signed release if needed.
 - `Impulse.icns`: app icon, copied from `impulse-gui/resources/Impulse.icns`.
+- `Impulse.entitlements`: hardened runtime entitlements for Developer ID signing (empty on
+  purpose; the file says why).
 
 Build and smoke-test from `impulse-rs/`:
 
@@ -28,5 +30,8 @@ Impulse.app/Contents/
   Resources/assets/vendor/xterm/   served by dioxus-desktop from Contents/Resources on macOS
 ```
 
-The build does not sign or notarize. A downloaded DMG is quarantined by Gatekeeper until the
-bundle is signed with a Developer ID and notarized; pass `--codesign-identity` once one is chosen.
+Locally the build does not sign unless you pass `--codesign-identity` (`-` for ad-hoc, or a
+Developer ID Application identity, which also applies `Impulse.entitlements` and signs the DMG).
+In CI, `release.yml` signs, notarizes and staples when the Apple secrets exist; see
+[`SIGNING.md`](SIGNING.md) for the secrets and how to make them. Without them the DMG is
+unsigned and Gatekeeper quarantines a downloaded copy.

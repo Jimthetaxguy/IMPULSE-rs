@@ -189,6 +189,8 @@ Preferred Dioxus packaging path:
 - [x] Make the tag release consume only the proven Dioxus package recipe (`build-desktop-macos`
       in `release.yml` builds, smokes, then uploads each DMG).
 - [ ] Sign with a Developer ID and notarize (needs the maintainer's Apple developer team).
+      The release job is wired for it (`scripts/macos-signing.sh`, `packaging/macos/SIGNING.md`)
+      and skips signing while the secrets are absent; tick this after the first notarized run.
 
 Fallback CLI-only path, explicitly chosen on 2026-09-14 for release truth. The legacy GUI source
 remains preserved; the inactive bundler entry point now refuses before any artifact mutation.
