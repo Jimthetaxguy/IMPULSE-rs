@@ -760,6 +760,13 @@ mod tests {
     #[tokio::test]
     async fn test_end_after_a_failed_save_does_not_record_the_session_twice() {
         use std::os::unix::fs::PermissionsExt;
+        // The save has to fail after the live state is read and the history
+        // line is appended, and only a read-only directory does that here.
+        // Root ignores the read-only bit, so the save would succeed.
+        if crate::test_support::running_as_root() {
+            eprintln!("skipped as root: a read-only directory cannot make the save fail");
+            return;
+        }
         let dir = tempfile::TempDir::new().unwrap();
         let state = State::new(dir.path().to_path_buf()).unwrap();
         let session = state.create_session("s".to_string(), None).await.unwrap();
