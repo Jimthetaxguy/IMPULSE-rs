@@ -110,8 +110,10 @@ The desktop DMG comes from `impulse-rs/scripts/build-macos-app.sh`, which bundle
 assets (layout in [`impulse-desktop/packaging/macos`](impulse-rs/impulse-desktop/packaging/macos/README.md)).
 `impulse-rs/scripts/smoke-macos-app.sh` then launches the packaged app on its native runner and
 fails unless the process stays up, the live Dioxus bridge reports ready, and the local xterm
-script, addon, and stylesheet load. The app is not yet Developer ID signed or notarized, so
-Gatekeeper blocks a downloaded copy until its quarantine flag is cleared. Packaged launch is not
+script, addon, and stylesheet load. The release job signs (Developer ID, hardened runtime),
+notarizes and staples the app once the maintainer's Apple secrets are added
+([`SIGNING.md`](impulse-rs/impulse-desktop/packaging/macos/SIGNING.md)); until then the DMGs are
+unsigned and Gatekeeper blocks a downloaded copy until its quarantine flag is cleared. Packaged launch is not
 full Dioxus operational acceptance and does not by itself unblock Tauri-adapter retirement.
 
 ### Governed Builder workflow

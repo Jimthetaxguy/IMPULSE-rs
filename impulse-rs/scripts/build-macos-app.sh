@@ -3,14 +3,18 @@
 #
 # Usage (from anywhere):
 #   impulse-rs/scripts/build-macos-app.sh [--target <triple>] [--version <x.y.z>]
-#       [--out <dir>] [--skip-dmg] [--codesign-identity <identity>]
+#       [--out <dir>] [--skip-dmg] [--codesign-identity <identity>] [--entitlements <plist>]
 #
 # Output, under --out (default: $CARGO_TARGET_DIR/macos-bundle/<target>):
 #   Impulse.app                  cockpit, with impulse-rs and ion beside it in Contents/MacOS
 #   Impulse-macos-<arch>.dmg     compressed disk image with an /Applications link
 #
 # Needs macOS with Xcode command line tools (hdiutil, plutil, lipo) and cargo. It installs
-# nothing. It does not sign or notarize unless --codesign-identity is given ("-" = ad-hoc).
+# nothing. It does not sign unless --codesign-identity is given ("-" = ad-hoc). With a real
+# identity (a Developer ID Application name or SHA-1 hash in the keychain) it signs every
+# binary with the hardened runtime and a secure timestamp, applies --entitlements (default:
+# impulse-desktop/packaging/macos/Impulse.entitlements) to the app, and signs the DMG.
+# It never notarizes; scripts/macos-signing.sh notarize does that in CI.
 # Run scripts/smoke-macos-app.sh on the result before shipping it.
 set -euo pipefail
 
@@ -29,6 +33,7 @@ VERSION=""
 OUT_DIR=""
 SKIP_DMG=0
 CODESIGN_IDENTITY=""
+ENTITLEMENTS=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,7 +42,8 @@ while [[ $# -gt 0 ]]; do
     --out) OUT_DIR="${2:?--out needs a value}"; shift 2 ;;
     --skip-dmg) SKIP_DMG=1; shift ;;
     --codesign-identity) CODESIGN_IDENTITY="${2:?--codesign-identity needs a value}"; shift 2 ;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --entitlements) ENTITLEMENTS="${2:?--entitlements needs a value}"; shift 2 ;;
+    -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -72,6 +78,11 @@ done
 for file in Info.plist Impulse.icns; do
   [[ -s "$PACKAGING_DIR/$file" ]] || die "missing $PACKAGING_DIR/$file"
 done
+ENTITLEMENTS="${ENTITLEMENTS:-$PACKAGING_DIR/Impulse.entitlements}"
+if [[ -n "$CODESIGN_IDENTITY" ]]; then
+  [[ -s "$ENTITLEMENTS" ]] || die "missing entitlements $ENTITLEMENTS"
+  plutil -lint "$ENTITLEMENTS" >/dev/null || die "entitlements $ENTITLEMENTS do not lint"
+fi
 
 echo "==> Building impulse-desktop, impulse-rs and ion for $TARGET (version $VERSION)"
 cd "$WORKSPACE_DIR"
@@ -107,10 +118,17 @@ if [[ -n "$CODESIGN_IDENTITY" ]]; then
   echo "==> Signing with identity '$CODESIGN_IDENTITY'"
   timestamp=(--timestamp)
   [[ "$CODESIGN_IDENTITY" == "-" ]] && timestamp=(--timestamp=none)
+  # Inside out: the companion binaries first, then the bundle (which signs impulse-desktop
+  # with the app's entitlements). No --deep: it would apply the app entitlements everywhere.
   codesign --force --options runtime "${timestamp[@]}" --sign "$CODESIGN_IDENTITY" \
     "$APP/Contents/MacOS/impulse-rs" "$APP/Contents/MacOS/ion"
-  codesign --force --options runtime "${timestamp[@]}" --sign "$CODESIGN_IDENTITY" "$APP"
-  codesign --verify --strict --verbose=2 "$APP"
+  codesign --force --options runtime "${timestamp[@]}" --entitlements "$ENTITLEMENTS" \
+    --sign "$CODESIGN_IDENTITY" "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
+  for bin in impulse-desktop impulse-rs ion; do
+    codesign --display --verbose=2 "$APP/Contents/MacOS/$bin" 2>&1 | grep -q 'flags=.*runtime' \
+      || die "$bin is not signed with the hardened runtime"
+  done
 else
   echo "==> Not signing (no --codesign-identity); Gatekeeper quarantines a downloaded copy"
 fi
@@ -125,6 +143,11 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
   hdiutil create -quiet -volname "Impulse $VERSION" -srcfolder "$staging" \
     -fs HFS+ -format UDZO -ov "$DMG"
   hdiutil verify -quiet "$DMG"
+  if [[ -n "$CODESIGN_IDENTITY" && "$CODESIGN_IDENTITY" != "-" ]]; then
+    echo "==> Signing $DMG"
+    codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG"
+    codesign --verify --strict --verbose=2 "$DMG"
+  fi
 fi
 
 echo
