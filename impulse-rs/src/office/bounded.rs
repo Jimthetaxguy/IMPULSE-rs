@@ -581,6 +581,20 @@ fn push_word_text(paragraph: &mut String, text: &str, in_row: bool) {
     }
 }
 
+/// Resolves one `&...;` reference inside Word text: a character reference
+/// (`&#65;`, `&#x41;`) or one of XML's five predefined entities. A docx part
+/// has no DTD, so any other entity name is malformed, as it was when
+/// quick-xml unescaped text events itself.
+fn resolve_word_reference(r: &quick_xml::events::BytesRef<'_>) -> Result<String> {
+    if let Some(ch) = r.resolve_char_ref()? {
+        return Ok(ch.to_string());
+    }
+    let name = r.decode()?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("unrecognized entity `&{name};`"))
+}
+
 /// Streams a Word document's `word/document.xml` through quick-xml into
 /// this module's own text under the character budget. The docx object
 /// tree, which is many times the size of the XML it is built from, is never
@@ -747,12 +761,24 @@ pub fn extract_word(path: &Path, label: &str, budget: ExtractBudget) -> Result<P
                 _ => {}
             },
             Event::Text(ref t) if skip_depth == 0 && in_text_run => {
-                let unescaped = t.unescape().map_err(|e| {
+                // quick-xml 0.38+ reports entity and character references as
+                // separate `GeneralRef` events, so a text event holds only
+                // literal characters and needs decoding, not unescaping.
+                let decoded = t.decode().map_err(|e| {
+                    anyhow::anyhow!("{label} could not be parsed: bad text encoding ({e})")
+                })?;
+                let chars = decoded.chars().count();
+                out.check_pending(paragraph_chars + chars + cell_chars + row_chars + 1, label)?;
+                push_word_text(&mut paragraph, &decoded, row_depth > 0);
+                paragraph_chars += chars;
+            }
+            Event::GeneralRef(ref r) if skip_depth == 0 && in_text_run => {
+                let resolved = resolve_word_reference(r).map_err(|e| {
                     anyhow::anyhow!("{label} could not be parsed: bad text escape ({e})")
                 })?;
-                let chars = unescaped.chars().count();
+                let chars = resolved.chars().count();
                 out.check_pending(paragraph_chars + chars + cell_chars + row_chars + 1, label)?;
-                push_word_text(&mut paragraph, &unescaped, row_depth > 0);
+                push_word_text(&mut paragraph, &resolved, row_depth > 0);
                 paragraph_chars += chars;
             }
             Event::CData(ref c) if skip_depth == 0 && in_text_run => {
@@ -957,6 +983,30 @@ mod tests {
         b.push(0, EMPTY_COLUMNS_INLINE + 1, "x");
         let (text, _) = b.finish();
         assert_eq!(text, "[9 empty columns]\tx");
+    }
+
+    #[test]
+    fn test_extract_word_resolves_entity_and_character_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refs.docx");
+        crate::office::test_fixtures::write_docx_body(
+            &path,
+            "<w:p><w:r><w:t>AT&amp;T &lt;b&gt; &quot;q&quot; &apos;s&apos; &#65;&#x42;</w:t></w:r></w:p>",
+        );
+        let parsed = extract_word(&path, "'refs'", ExtractBudget::DEFAULT).unwrap();
+        assert_eq!(parsed.text.trim_end(), "AT&T <b> \"q\" 's' AB");
+    }
+
+    #[test]
+    fn test_extract_word_rejects_an_undeclared_entity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_ref.docx");
+        crate::office::test_fixtures::write_docx_body(
+            &path,
+            "<w:p><w:r><w:t>a &nbsp; b</w:t></w:r></w:p>",
+        );
+        let err = extract_word(&path, "'bad_ref'", ExtractBudget::DEFAULT).unwrap_err();
+        assert!(err.to_string().contains("bad text escape"), "{err}");
     }
 
     #[test]

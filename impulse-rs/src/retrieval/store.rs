@@ -432,7 +432,7 @@ CREATE TABLE IF NOT EXISTS genome_vec (
             self.conn
                 .load_extension_enable()
                 .context("Failed to enable SQLite extension loading")?;
-            let result = self.conn.load_extension(&ext_path, None).is_ok();
+            let result = self.conn.load_extension(&ext_path, None::<&str>).is_ok();
             self.conn
                 .load_extension_disable()
                 .context("Failed to disable SQLite extension loading")?;

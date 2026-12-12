@@ -314,13 +314,15 @@ mod tests {
             );
         }
 
-        /// With overflow checks on, as in tests, calamine panics on an
-        /// inverted `<dimension>` and on a cell reference whose row
-        /// overflows `u32`. The office CLI and context provider call the
-        /// reader synchronously, so the panic must fail the one document
-        /// rather than unwind the caller.
+        /// Calamine 0.37 panicked (with overflow checks on) on an inverted
+        /// `<dimension>` and on a cell reference whose row overflows `u32`
+        /// (RUSTSEC-2026-0436 / RUSTSEC-2026-0628). Calamine 0.40 handles
+        /// both: the inverted range reads normally and the overflowing row
+        /// is refused as an ordinary error. Panic containment for whatever
+        /// a parser still gets wrong is covered by
+        /// `bounded::tests::test_contain_panics_turns_a_panic_into_an_error`.
         #[test]
-        fn test_parse_document_contains_a_parser_panic() {
+        fn test_parse_document_handles_former_parser_panics_without_panicking() {
             let dir = tempfile::tempdir().unwrap();
             let inverted = write_workbook_with_edited_sheet(dir.path(), "inverted", |xml| {
                 let start = xml.find("<dimension ref=\"").unwrap() + "<dimension ref=\"".len();
@@ -331,19 +333,14 @@ mod tests {
                 assert!(xml.contains("<c r=\"A1\""), "{xml}");
                 xml.replacen("<c r=\"A1\"", "<c r=\"A99999999999\"", 1)
             });
-            for path in [&inverted, &long_row] {
-                // Getting a result at all means no panic escaped.
-                let result = parse_document(path);
-                if cfg!(debug_assertions) {
-                    let err = result.unwrap_err();
-                    assert!(err.contains("the parser panicked"), "{err}");
-                }
-            }
-            let result = excel::get_sheet_info(&inverted);
-            if cfg!(debug_assertions) {
-                let err = result.unwrap_err();
-                assert!(err.contains("the parser panicked"), "{err}");
-            }
+
+            let parsed = parse_document(&inverted).unwrap();
+            assert!(parsed.content.contains("Sheet1"), "{}", parsed.content);
+            assert!(excel::get_sheet_info(&inverted).is_ok());
+
+            let err = parse_document(&long_row).unwrap_err();
+            assert!(err.contains("could not be parsed"), "{err}");
+            assert!(!err.contains("the parser panicked"), "{err}");
         }
 
         /// Calamine 0.37 reports a missing shared string as an error instead
