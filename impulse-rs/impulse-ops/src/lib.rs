@@ -24,7 +24,9 @@ pub mod role_assignment;
 /// `DiscardGovernedStagedWorktree` requests, staged materialization inside
 /// `RegisterGovernedTask`, and the flattened producer acknowledgements that
 /// carry `replayed` plus a reservation's `pending_rerun_reason`.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 9;
+/// v10 (ADR-0020) adds `ListMemoryCandidates` and the operator-class
+/// `DecideMemoryCandidate` review endpoints.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {

@@ -43,7 +43,7 @@ What already compiles, and where:
 | Who may accept | Operator-class connections only (ADR-0018) | [built] |
 | What is too risky to run | Guardrail rules scanned before every gated Ion tool call (`src/guardrail`, `ion_repl::chat`) | [built] |
 | How long work may run | Typed loop budgets with termination evidence (ADR-0017) | [built] |
-| What is worth remembering | Review-only memory candidates, promoted or dismissed by the operator (ADR-0013, ADR-0020) | [built, daemon endpoint and UI not built] |
+| What is worth remembering | Review-only memory candidates, promoted or dismissed by the operator (ADR-0013, ADR-0020) | [built: daemon endpoint and CLI; cockpit controls not built] |
 | Which model does which step | Harness-owned step model and typed endpoints (ADR-0015, ADR-0022) | [stage 1 built] |
 
 The thesis stays a thesis until one objective runs end to end through launched Builder and
@@ -157,8 +157,8 @@ Runtime exit is never acceptance, and an accepted run only proposes memory (ADR-
 Memory is a governed service, not a transcript. `GENOME.md` is hand-curated; `HISTORY.jsonl` is an
 append-only session log; FTS5 and semantic retrieval index both (`src/retrieval/`). Accepted runs
 stage review-only candidates (ADR-0013); promotion writes `MEMORY.jsonl` and a separate
-`GENOME_PROJECTION.md` (ADR-0020) [state and types built; the daemon decision endpoint, cockpit
-controls, and Ion integration are not built]. The blackboard is working state, not memory: it
+`GENOME_PROJECTION.md` (ADR-0020) [built: state, the v10 daemon decision endpoint, the
+`memory-review` CLI, and Ion `memory_search` over promoted records; cockpit controls not built]. The blackboard is working state, not memory: it
 expires.
 
 ## Surfaces
@@ -209,7 +209,7 @@ Steps 5 and 7 are the open work. Until they close, the vertical slice is not com
 - Token and money budgets.
 - ADR-0022 stage 2: Ion on typed endpoints, a provider trait, capability metadata, one endpoint
   policy, local-first routing.
-- The memory decision endpoint, cockpit controls, and Ion memory integration (ADR-0020).
+- Cockpit Promote/Dismiss controls for memory candidates (ADR-0020).
 - A daemon IPC endpoint for the blackboard, so external harnesses and the cockpit can use it.
 - A launched Supervisor runtime proven end to end through the governed path.
 - General role contracts and capability negotiation across runtimes.

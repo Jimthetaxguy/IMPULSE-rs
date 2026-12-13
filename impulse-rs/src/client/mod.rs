@@ -217,6 +217,10 @@ impl DaemonClient {
                 | DaemonRequest::RegisterGovernedTask { .. }
                 | DaemonRequest::PromoteGovernedOutcome { .. }
                 | DaemonRequest::DiscardGovernedStagedWorktree { .. }
+                // ADR-0020 (protocol v10): a promotion writes durable project
+                // memory, so the decision is refused off a non-operator
+                // connection. Listing the queue is a read and skips this.
+                | DaemonRequest::DecideMemoryCandidate { .. }
         ) || matches!(
             request,
             // A supervisor permission change is operator-only (ADR-0018).
@@ -607,6 +611,38 @@ impl DaemonClient {
         .await
     }
 
+    /// Read the accepted-run memory review queue and the ledger revision a
+    /// decision must name (ADR-0020).
+    pub async fn list_memory_candidates(
+        &self,
+        project_id: String,
+    ) -> Result<impulse_ops::memory_wiring::MemoryCandidateReviewSnapshot> {
+        self.governed_response(
+            DaemonRequest::ListMemoryCandidates {
+                request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest { project_id },
+            },
+            "list memory candidates",
+            RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Promote or dismiss one pending memory candidate (ADR-0020). Safe to
+    /// retry: the daemon replays a request id it has already decided.
+    pub async fn decide_memory_candidate(
+        &self,
+        decision: impulse_ops::memory_wiring::MemoryCandidateDecisionInput,
+    ) -> Result<impulse_ops::memory_wiring::DecideMemoryCandidateAck> {
+        self.governed_response(
+            DaemonRequest::DecideMemoryCandidate {
+                request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest { decision },
+            },
+            "decide memory candidate",
+            RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn chat(
         &self,
         session_id: String,
@@ -943,12 +979,41 @@ mod tests {
             DaemonRequest::ListGovernedTasks {
                 project_id: "project-a".to_string(),
             },
+            DaemonRequest::ListMemoryCandidates {
+                request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {
+                    project_id: "project-a".to_string(),
+                },
+            },
         ] {
             assert!(
                 !DaemonClient::requires_operator_class(&request),
                 "reads must not pay for a handshake"
             );
         }
+    }
+
+    #[test]
+    fn test_memory_decisions_present_the_operator_capability() {
+        let decide = DaemonRequest::DecideMemoryCandidate {
+            request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest {
+                decision: impulse_ops::memory_wiring::MemoryCandidateDecisionInput {
+                    request_id: impulse_ops::governed_task::GovernedRequestId::try_new("decide-1")
+                        .unwrap(),
+                    project_id: "project-a".to_string(),
+                    candidate_id: impulse_ops::memory_candidate::MemoryCandidateId::try_new(
+                        format!("memory-candidate-{}", "a".repeat(64)),
+                    )
+                    .unwrap(),
+                    decision: impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Promote,
+                    actor: impulse_ops::governed_task::GovernedActor {
+                        kind: impulse_ops::governed_task::GovernedActorKind::Operator,
+                        id: "operator".to_string(),
+                    },
+                    expected_ledger_revision: 0,
+                },
+            },
+        };
+        assert!(DaemonClient::requires_operator_class(&decide));
     }
 
     #[test]

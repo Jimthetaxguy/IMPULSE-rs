@@ -173,9 +173,107 @@ pub struct DecideMemoryCandidateRequest {
 }
 
 /// Daemon acknowledgement.
+///
+/// `indexed_records` and `index_error` report the daemon's follow-up reindex
+/// after a promotion (the decision itself never opens SQLite inside the ledger
+/// lock, ADR-0020 rule 18). Both are absent for a dismissal or a replay, and
+/// serde-defaulted so an ack from a daemon that did not reindex still loads.
+/// A failed reindex never undoes the decision: the marker stays dirty and the
+/// next promotion, or `impulse-rs memory-review reindex`, catches up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideMemoryCandidateAck {
     pub outcome: MemoryCandidateDecisionOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_records: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_error: Option<String>,
+}
+
+/// Daemon request: read the accepted-run review queue.
+///
+/// Read-only and not operator-gated: the same candidates already reach every
+/// connection through the workbench snapshot. What this adds is the ledger
+/// `revision` a decision must name as `expected_ledger_revision`, read under
+/// the same lock as the candidates so the pair is consistent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListMemoryCandidatesRequest {
+    pub project_id: String,
+}
+
+/// The review queue as one consistent read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCandidateReviewSnapshot {
+    pub project_id: String,
+    /// Compare-and-swap value for the next decision.
+    pub ledger_revision: u64,
+    /// Every candidate for the project, pending and decided, newest first.
+    pub candidates: Vec<AcceptedRunMemoryCandidate>,
+    /// Committed promoted records currently in the projection.
+    pub promoted_record_count: usize,
+    /// Whether the retrieval index is behind the projection.
+    pub retrieval_index_dirty: bool,
+}
+
+impl MemoryCandidateReviewSnapshot {
+    /// Candidates still awaiting an operator decision.
+    pub fn pending(&self) -> impl Iterator<Item = &AcceptedRunMemoryCandidate> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.status.is_pending())
+    }
+
+    /// Resolve an operator-typed candidate reference: the full id, or a unique
+    /// prefix of the hex after `memory-candidate-` (at least 8 characters),
+    /// the way a short Git hash names a commit.
+    pub fn resolve_candidate(
+        &self,
+        reference: &str,
+    ) -> Result<&AcceptedRunMemoryCandidate, MemoryWiringContractError> {
+        const PREFIX: &str = "memory-candidate-";
+        const MIN_SHORT_ID: usize = 8;
+        let reference = reference.trim();
+        if let Some(exact) = self
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id.as_str() == reference)
+        {
+            return Ok(exact);
+        }
+        let short = reference.strip_prefix(PREFIX).unwrap_or(reference);
+        if short.len() < MIN_SHORT_ID || !short.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(MemoryWiringContractError::InvalidField {
+                field: "candidate_id",
+                message: format!(
+                    "`{reference}` is not a candidate id or a hex prefix of at least \
+                     {MIN_SHORT_ID} characters"
+                ),
+            });
+        }
+        let mut matches = self.candidates.iter().filter(|candidate| {
+            candidate
+                .id
+                .as_str()
+                .strip_prefix(PREFIX)
+                .is_some_and(|hex| hex.starts_with(short))
+        });
+        match (matches.next(), matches.next()) {
+            (Some(only), None) => Ok(only),
+            (None, _) => Err(MemoryWiringContractError::InvalidField {
+                field: "candidate_id",
+                message: format!(
+                    "no candidate in project `{}` matches `{reference}`",
+                    self.project_id
+                ),
+            }),
+            (Some(_), Some(_)) => Err(MemoryWiringContractError::InvalidField {
+                field: "candidate_id",
+                message: format!(
+                    "`{reference}` matches more than one candidate; use more characters"
+                ),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -376,10 +474,21 @@ mod tests {
             projection_digest: format!("sha256:{}", "e".repeat(64)),
             retrieval_index_dirty: true,
         };
-        let ack = DecideMemoryCandidateAck { outcome };
+        let ack = DecideMemoryCandidateAck {
+            outcome,
+            indexed_records: Some(1),
+            index_error: None,
+        };
         let decoded: DecideMemoryCandidateAck =
             serde_json::from_str(&serde_json::to_string(&ack).unwrap()).unwrap();
         assert_eq!(decoded, ack);
+
+        // An ack from a daemon that did not reindex still loads.
+        let mut bare = serde_json::to_value(&ack).unwrap();
+        bare.as_object_mut().unwrap().remove("indexed_records");
+        let bare: DecideMemoryCandidateAck = serde_json::from_value(bare).unwrap();
+        assert_eq!(bare.indexed_records, None);
+        assert_eq!(bare.index_error, None);
 
         let mut dismissed = ack.outcome;
         dismissed.record = None;
@@ -401,5 +510,88 @@ mod tests {
             .unwrap()
             .insert("authentication".to_string(), serde_json::json!("declared"));
         assert!(serde_json::from_value::<DecideMemoryCandidateRequest>(json).is_err());
+    }
+
+    fn snapshot_with(ids: &[&str]) -> MemoryCandidateReviewSnapshot {
+        let candidates = ids
+            .iter()
+            .map(|hex| {
+                let mut candidate = crate::memory_candidate::tests::candidate();
+                candidate.id =
+                    MemoryCandidateId::try_new(format!("memory-candidate-{hex}")).unwrap();
+                candidate
+            })
+            .collect();
+        MemoryCandidateReviewSnapshot {
+            project_id: "project-a".to_string(),
+            ledger_revision: 2,
+            candidates,
+            promoted_record_count: 0,
+            retrieval_index_dirty: false,
+        }
+    }
+
+    #[test]
+    fn test_review_snapshot_and_list_request_round_trip_through_serde() {
+        let snapshot = snapshot_with(&[&"a".repeat(64)]);
+        let decoded: MemoryCandidateReviewSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.pending().count(), 1);
+
+        let request = ListMemoryCandidatesRequest {
+            project_id: "project-a".to_string(),
+        };
+        let decoded: ListMemoryCandidatesRequest =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+        assert!(serde_json::from_value::<ListMemoryCandidatesRequest>(
+            serde_json::json!({"project_id": "project-a", "extra": 1})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_resolve_candidate_accepts_full_id_and_unique_prefix() {
+        let first = format!("1234abcd{}", "0".repeat(56));
+        let second = format!("1234abce{}", "0".repeat(56));
+        let snapshot = snapshot_with(&[&first, &second]);
+
+        let full = format!("memory-candidate-{first}");
+        assert_eq!(snapshot.resolve_candidate(&full).unwrap().id.as_str(), full);
+        assert_eq!(
+            snapshot.resolve_candidate("1234abce").unwrap().id.as_str(),
+            format!("memory-candidate-{second}")
+        );
+        assert_eq!(
+            snapshot
+                .resolve_candidate("memory-candidate-1234abcd")
+                .unwrap()
+                .id
+                .as_str(),
+            full
+        );
+    }
+
+    #[test]
+    fn test_resolve_candidate_ambiguous_short_or_missing_is_refused() {
+        let first = format!("1234abcd{}", "0".repeat(56));
+        let second = format!("1234abce{}", "0".repeat(56));
+        let snapshot = snapshot_with(&[&first, &second]);
+
+        let ambiguous = snapshot.resolve_candidate("1234abc").unwrap_err();
+        assert!(ambiguous.to_string().contains("at least 8"));
+        let ambiguous = format!(
+            "{}",
+            snapshot.resolve_candidate(&"1234ab".repeat(2)).unwrap_err()
+        );
+        assert!(ambiguous.contains("no candidate"), "{ambiguous}");
+        let shared = snapshot_with(&[&first, &format!("1234abcd{}", "1".repeat(56))]);
+        let error = shared
+            .resolve_candidate("1234abcd")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("more than one"), "{error}");
+        assert!(snapshot.resolve_candidate("not-hex!").is_err());
     }
 }

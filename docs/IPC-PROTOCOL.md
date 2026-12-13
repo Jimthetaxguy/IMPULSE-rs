@@ -1,7 +1,7 @@
 # Impulse IPC Protocol
 
 > Unix domain socket protocol between Impulse daemon and clients (GUI, CLI `--daemon` mode).
-> **Protocol version: 9** — see [Version section](#protocol-version) for upgrade notes.
+> **Protocol version: 10** — see [Version section](#protocol-version) for upgrade notes.
 
 ---
 
@@ -52,7 +52,7 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **9** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **10** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
@@ -68,6 +68,13 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v9:** v10 (ADR-0020) adds `ListMemoryCandidates`, a read-only review-queue
+request open to any connection, and `DecideMemoryCandidate`, which promotes or dismisses one
+candidate and is operator-class: a non-operator connection is refused with the typed error before
+the ledger, `MEMORY.jsonl`, or the projection is read or written. The decision acknowledgement adds
+optional `indexed_records` and `index_error` fields, reporting the best-effort reindex of promoted
+records that follows a promotion. An older client is unaffected by the new variants.
 
 **Upgrading from v8:** v9 makes ADR-0019's staged producers reachable. `RegisterGovernedTask`
 materializes the staged worktree when `registration.world_scope` is `staged_authoritative`, before
@@ -203,6 +210,18 @@ reads the file — see ADR-0018.
 | `RunGovernedSupervisorReview` | `{request: {request_id, project_id, task_id, expected_revision}}` | v5 | Run one strict API-only Supervisor review and derive its verdict |
 | `PromoteGovernedOutcome` | `{request: {request_id, project_id, task_id, expected_revision}}` | v9 | Fast-forward the canonical branch onto an accepted staged outcome (operator-class) |
 | `DiscardGovernedStagedWorktree` | `{request: {request_id, project_id, task_id, expected_revision, reason}}` | v9 | Reclaim a finished staged worktree (operator-class) |
+
+### Memory review
+
+| Request | Data | Since | Description |
+|---------|------|-------|-------------|
+| `ListMemoryCandidates` | `{request: {project_id}}` | v10 | Review queue: candidates newest first, current `ledger_revision`, promoted record count, index state |
+| `DecideMemoryCandidate` | `{request: {decision: {request_id, project_id, candidate_id, decision, actor, expected_ledger_revision}}}` | v10 | Promote (`{"kind": "promote"}`) or dismiss (`{"kind": "dismiss", "data": {"reason": "..."}}`) one candidate (operator-class) |
+
+`DecideMemoryCandidate` is idempotent by `request_id`, compare-and-swap on
+`expected_ledger_revision`, and stamps `authentication` from the connection class. A promotion
+that leaves the retrieval index dirty is followed by a best-effort reindex of promoted records; its
+result is `indexed_records`, or `index_error` if the reindex failed after the decision committed.
 
 **Staged world scope (v9).** A registration carrying `world_scope: "staged_authoritative"` is an
 operator-initiated launch: the daemon materializes `<workspace>/.impulse/worktrees/<task id>` from
@@ -526,7 +545,7 @@ All responses use the `DaemonResponse` enum.
 Contains the result as a JSON value. The structure depends on the request.
 
 ```json
-{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 9}}}
+{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 10}}}
 ```
 
 ### Error
@@ -621,6 +640,17 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 ---
 
 ## Changelog
+
+### v10 — Memory review endpoint
+
+Added 2026-12-11 (ADR-0020 handoff):
+
+- `ListMemoryCandidates` (read-only) and `DecideMemoryCandidate` (operator-class) request variants.
+- `DecideMemoryCandidateAck.indexed_records` and `index_error`, both optional and omitted when absent.
+- CLI `impulse-rs memory-review list` (direct or `--daemon`) and `impulse-rs --daemon memory-review
+  promote|dismiss`, which accept a full candidate id or a unique prefix of at least 8 hex characters.
+- Ion `memory_search` gains scope `promoted` (included in `all`), reading promoted records from the
+  retrieval index.
 
 ### v9 — Daemon governed wiring
 

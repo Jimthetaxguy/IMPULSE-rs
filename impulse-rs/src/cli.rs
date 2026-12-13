@@ -102,6 +102,48 @@ pub enum VoiceCommands {
     },
 }
 
+/// Accepted-run memory review subcommands (ADR-0020).
+#[derive(Subcommand)]
+pub enum MemoryReviewCommands {
+    /// Show the review queue and the ledger revision. Works with or without --daemon.
+    List {
+        /// Project id; defaults to `IMPULSE_PROJECT_ID`, then the current directory's name.
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Include candidates that were already promoted or dismissed.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Promote a pending candidate into durable project memory. Operator-class; needs --daemon.
+    Promote {
+        /// Candidate id, or a unique prefix of at least 8 hex characters.
+        candidate: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        /// Operator id recorded on the decision.
+        #[arg(long, default_value = "operator")]
+        actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dismiss a pending candidate with a reason. Operator-class; needs --daemon.
+    Dismiss {
+        /// Candidate id, or a unique prefix of at least 8 hex characters.
+        candidate: String,
+        /// Why the candidate is not worth keeping; recorded on the decision.
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long, default_value = "operator")]
+        actor: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     Daemon {
@@ -746,6 +788,11 @@ pub enum Commands {
         task_id: Option<String>,
         #[arg(long)]
         json: bool,
+    },
+    /// Review accepted-run memory candidates: list, promote, dismiss (ADR-0020).
+    MemoryReview {
+        #[command(subcommand)]
+        action: MemoryReviewCommands,
     },
     /// Reclaim a finished staged worktree (ADR-0019). Operator-class only.
     GovernedDiscard {

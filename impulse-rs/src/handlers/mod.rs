@@ -20,6 +20,7 @@ pub mod injection_handlers;
 pub mod internal_pdf_text;
 pub mod ion;
 pub mod memory;
+pub mod memory_review;
 pub mod office;
 pub mod plugin_handlers;
 pub mod retrieval;

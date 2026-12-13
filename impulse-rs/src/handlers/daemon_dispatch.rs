@@ -199,6 +199,9 @@ pub async fn dispatch(
         } => {
             handle_governed_discard(client, project_id, task_id, reason, json).await?;
         }
+        Commands::MemoryReview { action } => {
+            super::memory_review::handle_daemon(client, action).await?;
+        }
         Commands::SearchHistory { .. }
         | Commands::SearchGenome { .. }
         | Commands::IndexMemory { .. }

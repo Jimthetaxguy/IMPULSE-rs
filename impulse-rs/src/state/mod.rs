@@ -22,3 +22,10 @@ pub use governed_task::*;
 pub use persistence::*;
 pub use producer_reservation::*;
 pub use session::*;
+
+/// Fixtures other modules' tests use to stand up a project with an accepted
+/// governed run (and so a pending memory candidate) without re-deriving one.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::governed_task::tests::{accept_run, state};
+}

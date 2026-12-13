@@ -779,6 +779,16 @@ pub(crate) fn validate_request_fields(
     | DaemonRequest::DiscardGovernedStagedWorktree {
         request:
             impulse_ops::governed_wiring::GovernedStagedWorktreeDiscardRequest { project_id, .. },
+    }
+    | DaemonRequest::ListMemoryCandidates {
+        request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest { project_id },
+    }
+    | DaemonRequest::DecideMemoryCandidate {
+        request:
+            impulse_ops::memory_wiring::DecideMemoryCandidateRequest {
+                decision:
+                    impulse_ops::memory_wiring::MemoryCandidateDecisionInput { project_id, .. },
+            },
     } = request
     {
         reject_control_chars(project_id, "project_id")?;
@@ -891,6 +901,14 @@ pub(crate) async fn process_request(
                 connection_class,
             )
             .await
+        }
+
+        // ADR-0020 memory review. The decision is operator-class only and the
+        // check runs at the top of `memory_wiring`, before any state read.
+        DaemonRequest::ListMemoryCandidates { .. }
+        | DaemonRequest::DecideMemoryCandidate { .. } => {
+            super::memory_wiring::handle_memory_review_request(request, &state, connection_class)
+                .await
         }
 
         // Supervisor group. A permission change is operator-only, checked

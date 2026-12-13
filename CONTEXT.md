@@ -112,17 +112,18 @@ The operator-class decision that turns one pending candidate into a memory recor
 then regenerate the projection and mark the retrieval index dirty. Its sibling is dismissal, which
 requires a nonblank reason and produces no record. Both are terminal, idempotent by request id, and
 refused on a candidate that no longer matches its accepted governed-task derivation.
-- **Boundary:** this state-layer method and its request types are implemented; the daemon decision
-  endpoint, Dioxus Memory controls, and Ion integration remain deferred. The input carries no
-  authentication field; the future daemon endpoint must stamp provenance from the connection
-  class, as the existing operator-decision endpoint does (ADR-0018).
+- **Boundary:** the state-layer method, its request types, and the protocol v10 daemon endpoint
+  (`DecideMemoryCandidate`, operator-class, plus the read-only `ListMemoryCandidates`) are
+  implemented; Dioxus Memory controls remain deferred. The input carries no authentication field;
+  the endpoint stamps provenance from the connection class, as the operator-decision endpoint does
+  (ADR-0018).
 - **Source:** `impulse-ops/src/memory_wiring.rs`, `src/state/memory_candidate.rs`, ADR-0020.
 
 ### projection — `[code]`
 `.impulse/GENOME_PROJECTION.md`: the deterministic, byte-stable markdown rendering of the currently
 valid memory records, regenerated wholesale and never hand-edited or merged into. Runtime memory
-consumers must use the projection rather than raw candidates; ADR-0020's Ion integration remains
-deferred.
+consumers must use the projection rather than raw candidates; Ion's `memory_search` reads promoted
+records from the retrieval index under scope `promoted`.
 - **Boundary:** distinct from `GENOME.md`, which stays hand-curated and is never regenerated —
   raw candidates, promoted records, and the projection are separate artifacts.
 - **Source:** `src/state/memory_record.rs`, ADR-0020.
