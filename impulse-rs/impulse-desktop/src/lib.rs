@@ -14,6 +14,7 @@ pub mod host_bridge;
 pub mod host_commands;
 pub mod launch_probe;
 pub mod mcp;
+pub mod memory_review;
 pub mod native;
 pub mod runtime;
 pub mod theme;
@@ -37,6 +38,7 @@ pub use mcp::{
     ReviewDecision, ReviewDecisionTool, ReviewInjectionTool, ReviewQueueItem, ReviewQueueStatus,
     SearchMemoryTool,
 };
+pub use memory_review::MemoryCandidateDecisionUiRequest;
 pub use native::{
     DefaultNativeIslandHost, NativeIslandHost, NativeIslandKind, NativeIslandRequest,
     NativeIslandResult,

@@ -190,7 +190,13 @@ pub async fn build_snapshot(
         .iter()
         .filter(|artifact| artifact.status == ArtifactStatus::Staged)
         .count()
-        .saturating_add(memory_candidates.len());
+        // A decided candidate (ADR-0020) no longer waits on anyone.
+        .saturating_add(
+            memory_candidates
+                .iter()
+                .filter(|candidate| candidate.status.is_pending())
+                .count(),
+        );
 
     let agents = sessions
         .iter()

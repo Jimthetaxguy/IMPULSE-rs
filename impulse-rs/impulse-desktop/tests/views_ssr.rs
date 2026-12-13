@@ -2,17 +2,34 @@
 //! These stay DTO-bound: Rust state shapes drive Dioxus rendering.
 
 use dioxus::prelude::*;
-use impulse_desktop::{ArtifactsView, MemoryView, MemoryViewProps};
-use impulse_ops::governed_task::{GovernedRecordId, GovernedTaskId, GovernedVerificationProfile};
+use impulse_desktop::{ArtifactsView, MemoryView};
+use impulse_ops::governed_task::{
+    GovernedActor, GovernedActorKind, GovernedRecordId, GovernedTaskId, GovernedVerificationProfile,
+};
 use impulse_ops::memory_candidate::{
     AcceptedRunCommandEvidence, AcceptedRunMemoryCandidate, AcceptedRunSourceAssurance,
-    MemoryCandidateId, MemoryCandidateStatus, ACCEPTED_RUN_MEMORY_CANDIDATE_SCHEMA_VERSION,
-    ACCEPTED_RUN_MEMORY_DERIVATION_VERSION,
+    MemoryCandidateId, MemoryCandidateStatus, MemoryRecordId,
+    ACCEPTED_RUN_MEMORY_CANDIDATE_SCHEMA_VERSION, ACCEPTED_RUN_MEMORY_DERIVATION_VERSION,
+    MEMORY_RECORD_ID_PREFIX,
 };
 use impulse_ops::{
     ArtifactAction, ArtifactEnvelope, ArtifactStatus, ArtifactViewHint, ContextHealthSummary,
     InsightRecord, MemorySummary, RetrievalSummary,
 };
+
+/// `MemoryView` takes an `EventHandler`, which only a running component can
+/// build, so the SSR tests render it through this wrapper.
+#[component]
+fn MemoryHarness(
+    context: ContextHealthSummary,
+    memory: MemorySummary,
+    retrieval: RetrievalSummary,
+    memory_candidates: Vec<AcceptedRunMemoryCandidate>,
+) -> Element {
+    rsx! {
+        MemoryView { context, memory, retrieval, memory_candidates, on_decide: move |_| {} }
+    }
+}
 
 fn render_dom(mut vdom: VirtualDom) -> String {
     vdom.rebuild_in_place();
@@ -102,8 +119,8 @@ fn test_memory_view_binds_context_memory_and_retrieval() {
     };
 
     let html = render_dom(VirtualDom::new_with_props(
-        MemoryView,
-        MemoryViewProps {
+        MemoryHarness,
+        MemoryHarnessProps {
             context,
             memory,
             retrieval,
@@ -142,8 +159,8 @@ fn test_memory_view_fallbacks_for_empty_and_none_fields() {
     let retrieval = RetrievalSummary::default();
 
     let html = render_dom(VirtualDom::new_with_props(
-        MemoryView,
-        MemoryViewProps {
+        MemoryHarness,
+        MemoryHarnessProps {
             context,
             memory,
             retrieval,
@@ -159,12 +176,12 @@ fn test_memory_view_fallbacks_for_empty_and_none_fields() {
 }
 
 #[test]
-fn test_memory_view_renders_review_only_candidate_provenance_without_actions() {
+fn test_memory_view_renders_pending_candidate_provenance_with_review_actions() {
     let candidate = accepted_run_candidate();
     let candidate_id = candidate.id.to_string();
     let html = render_dom(VirtualDom::new_with_props(
-        MemoryView,
-        MemoryViewProps {
+        MemoryHarness,
+        MemoryHarnessProps {
             context: ContextHealthSummary::default(),
             memory: MemorySummary::default(),
             retrieval: RetrievalSummary::default(),
@@ -184,10 +201,58 @@ fn test_memory_view_renders_review_only_candidate_provenance_without_actions() {
     assert!(html.contains("decision-01"));
     assert!(html.contains("Keep the candidate review-only"));
 
-    assert!(!html.contains("<button"));
-    assert!(!html.contains("Promote"));
+    // ADR-0020: a pending candidate offers exactly Promote and Dismiss.
+    assert!(html.contains("data-memory-control=\"promote\""));
+    assert!(html.contains("Promote to project memory"));
+    assert!(html.contains("data-memory-control=\"dismiss\""));
+    // The dismissal reason form opens only after Dismiss is pressed.
+    assert!(!html.contains("dismiss-confirmation"));
+    assert!(!html.contains("dismiss-confirm"));
+    assert_eq!(html.matches("<button").count(), 2);
+    // The stat counts what awaits review, not every candidate ever staged.
+    assert!(html.contains("awaiting review · 0 decided"));
     assert!(!html.contains(">Apply<"));
     assert!(!html.contains("artifact-actions"));
+}
+
+#[test]
+fn test_memory_view_offers_no_review_actions_for_decided_candidates() {
+    let operator = GovernedActor {
+        kind: GovernedActorKind::Operator,
+        id: "local-operator-ui".to_string(),
+    };
+    let mut promoted = accepted_run_candidate();
+    promoted.status = MemoryCandidateStatus::Promoted {
+        record_id: MemoryRecordId::try_new(format!("{MEMORY_RECORD_ID_PREFIX}{}", "9".repeat(64)))
+            .unwrap(),
+        decided_at: "2026-12-13T07:00:00Z".to_string(),
+        decided_by: operator.clone(),
+    };
+    let mut dismissed = accepted_run_candidate();
+    dismissed.id =
+        MemoryCandidateId::try_new(format!("memory-candidate-{}", "b".repeat(64))).unwrap();
+    dismissed.status = MemoryCandidateStatus::Dismissed {
+        reason: "Superseded by a later run".to_string(),
+        decided_at: "2026-12-13T07:01:00Z".to_string(),
+        decided_by: operator,
+    };
+
+    let html = render_dom(VirtualDom::new_with_props(
+        MemoryHarness,
+        MemoryHarnessProps {
+            context: ContextHealthSummary::default(),
+            memory: MemorySummary::default(),
+            retrieval: RetrievalSummary::default(),
+            memory_candidates: vec![promoted, dismissed],
+        },
+    ));
+
+    assert!(html.contains("Promoted — in the GENOME projection"));
+    assert!(html.contains("Dismissed — not stored in GENOME"));
+    // A decision is terminal, so a decided card has no controls at all.
+    assert!(!html.contains("<button"));
+    assert!(!html.contains("data-memory-control"));
+    assert!(html.contains("awaiting review · 2 decided"));
 }
 
 #[component]

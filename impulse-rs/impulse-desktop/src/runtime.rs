@@ -18,6 +18,10 @@ use impulse_ops::governed_wiring::{
     GovernedProducerAck, GovernedPromotionRequest, GovernedStagedConfigRefusalAck,
     GovernedStagedWorktreeDiscardAck, GovernedStagedWorktreeDiscardRequest,
 };
+use impulse_ops::memory_wiring::{
+    DecideMemoryCandidateAck, DecideMemoryCandidateRequest, ListMemoryCandidatesRequest,
+    MemoryCandidateReviewSnapshot,
+};
 use impulse_ops::role_assignment::{AgentRoleAssignment, EnforcementStrength, RoleCompatibility};
 use impulse_ops::{AgentRole, AgentStatus, ContextHealthSummary, MachineTarget};
 use impulse_term::{backend::TerminationOutcome, TerminalBackend};
@@ -27,6 +31,10 @@ use uuid::Uuid;
 use crate::bridge::{
     DesktopBridgeError, TerminalBridge, TerminalCloseRequest, TerminalFocusRequest,
     TerminalOpenRequest, TerminalResizeRequest, TerminalSessionResponse, TerminalWriteRequest,
+};
+use crate::memory_review::{
+    check_decision_ack, compose_decision, MemoryCandidateDecisionUiRequest,
+    MEMORY_DECISION_ATTEMPTS,
 };
 
 /// Tasks are copied into `IMPULSE_TASK`; keep that environment value bounded
@@ -86,6 +94,25 @@ pub trait GovernedTaskGateway: Send + Sync {
         _request: GovernedStagedWorktreeDiscardRequest,
     ) -> Result<GovernedStagedWorktreeDiscardAck, String> {
         Err("this governed task gateway does not implement staged-worktree discard".to_string())
+    }
+
+    /// Read the accepted-run memory review queue with its ledger revision
+    /// (ADR-0020, protocol v10). Defaulted, like the v9 producers above, so a
+    /// gateway that predates protocol v10 keeps compiling and fails closed.
+    fn list_memory_candidates(
+        &self,
+        _request: ListMemoryCandidatesRequest,
+    ) -> Result<MemoryCandidateReviewSnapshot, String> {
+        Err("this governed task gateway does not implement the memory review queue".to_string())
+    }
+
+    /// Promote or dismiss one pending memory candidate (ADR-0020, protocol
+    /// v10). Operator-class only on the daemon side.
+    fn decide_memory_candidate(
+        &self,
+        _request: DecideMemoryCandidateRequest,
+    ) -> Result<DecideMemoryCandidateAck, String> {
+        Err("this governed task gateway does not implement memory candidate decisions".to_string())
     }
 
     fn routing_metadata(&self) -> Option<GovernedRoutingMetadata> {
@@ -1608,6 +1635,44 @@ impl DesktopRuntime {
             discarded_root: acknowledged.discarded_root,
             unreferenced_accepted_commit: acknowledged.unreferenced_accepted_commit,
         })
+    }
+
+    /// Promote or dismiss one accepted-run memory candidate (ADR-0020).
+    ///
+    /// Reads the review queue first so the decision names the ledger revision
+    /// the daemon holds now, and refuses locally when the candidate is gone or
+    /// already decided. A revision conflict means another decision landed
+    /// between the read and the write, so the read is repeated, keeping the
+    /// same request id, up to [`MEMORY_DECISION_ATTEMPTS`] times.
+    ///
+    /// The candidate card itself changes only when the daemon's next ops
+    /// snapshot arrives; this acknowledgement is not adopted as state.
+    pub fn decide_memory_candidate(
+        &self,
+        request: MemoryCandidateDecisionUiRequest,
+    ) -> Result<DecideMemoryCandidateAck, DesktopBridgeError> {
+        let gateway = self.governed_task_gateway()?;
+        let failed = |message: String| DesktopBridgeError::GovernedTaskFailed { message };
+        let mut last_conflict = None;
+        for _ in 0..MEMORY_DECISION_ATTEMPTS {
+            let review = gateway
+                .list_memory_candidates(ListMemoryCandidatesRequest {
+                    project_id: request.project_id.clone(),
+                })
+                .map_err(failed)?;
+            let decision = compose_decision(&request, &review).map_err(failed)?;
+            match gateway.decide_memory_candidate(decision) {
+                Ok(ack) => {
+                    check_decision_ack(&request, &ack).map_err(failed)?;
+                    return Ok(ack);
+                }
+                Err(error) if error.contains("revision conflict") => last_conflict = Some(error),
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        Err(failed(last_conflict.unwrap_or_else(|| {
+            "memory candidate decision exhausted its revision retries".to_string()
+        })))
     }
 
     fn governed_task_gateway(&self) -> Result<&Arc<dyn GovernedTaskGateway>, DesktopBridgeError> {
@@ -3174,6 +3239,10 @@ mod tests {
         reject_running: bool,
         corrupt_running: bool,
         reject_runtime_exit: bool,
+        memory_review: Mutex<Option<MemoryCandidateReviewSnapshot>>,
+        memory_conflicts: Mutex<usize>,
+        memory_list_calls: Mutex<usize>,
+        memory_decisions: Mutex<Vec<DecideMemoryCandidateRequest>>,
     }
 
     impl TestGovernedTaskGateway {
@@ -3186,6 +3255,7 @@ mod tests {
                 reject_running: false,
                 corrupt_running: false,
                 reject_runtime_exit: false,
+                ..Self::default()
             }
         }
 
@@ -3227,6 +3297,47 @@ mod tests {
     }
 
     impl GovernedTaskGateway for TestGovernedTaskGateway {
+        fn list_memory_candidates(
+            &self,
+            request: ListMemoryCandidatesRequest,
+        ) -> Result<MemoryCandidateReviewSnapshot, String> {
+            *self.memory_list_calls.lock().unwrap() += 1;
+            let review = self
+                .memory_review
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "no test memory review".to_string())?;
+            assert_eq!(review.project_id, request.project_id);
+            Ok(review)
+        }
+
+        fn decide_memory_candidate(
+            &self,
+            request: DecideMemoryCandidateRequest,
+        ) -> Result<DecideMemoryCandidateAck, String> {
+            let mut conflicts = self.memory_conflicts.lock().unwrap();
+            let mut review = self.memory_review.lock().unwrap();
+            let review = review.as_mut().expect("test memory review");
+            if *conflicts > 0 {
+                // Another decision landed between this caller's read and
+                // write: the ledger moved on.
+                *conflicts -= 1;
+                review.ledger_revision += 1;
+                return Err(format!(
+                    "memory candidate ledger revision conflict: expected {}, current {}",
+                    request.decision.expected_ledger_revision, review.ledger_revision
+                ));
+            }
+            assert_eq!(
+                request.decision.expected_ledger_revision,
+                review.ledger_revision
+            );
+            let ack = crate::memory_review::tests::ack_for(&request);
+            self.memory_decisions.lock().unwrap().push(request);
+            Ok(ack)
+        }
+
         fn promote_outcome(
             &self,
             _request: GovernedPromotionRequest,
@@ -3353,6 +3464,84 @@ mod tests {
                 fencing_generation: None,
             })
         }
+    }
+
+    fn runtime_with_memory_review(
+        candidates: Vec<impulse_ops::memory_candidate::AcceptedRunMemoryCandidate>,
+        conflicts: usize,
+    ) -> (DesktopRuntime, Arc<TestGovernedTaskGateway>) {
+        let (runtime, gateway) = runtime_with_task_gateway();
+        *gateway.memory_review.lock().unwrap() =
+            Some(crate::memory_review::tests::review(4, candidates));
+        *gateway.memory_conflicts.lock().unwrap() = conflicts;
+        (runtime, gateway)
+    }
+
+    #[test]
+    fn test_memory_decision_rereads_the_queue_after_a_revision_conflict() {
+        let candidate = crate::memory_review::tests::candidate('a');
+        let request = MemoryCandidateDecisionUiRequest::promote(&candidate).unwrap();
+        let (runtime, gateway) = runtime_with_memory_review(vec![candidate], 1);
+
+        let ack = runtime.decide_memory_candidate(request.clone()).unwrap();
+
+        assert_eq!(ack.outcome.decision.request_id, request.request_id);
+        assert_eq!(*gateway.memory_list_calls.lock().unwrap(), 2);
+        let decisions = gateway.memory_decisions.lock().unwrap();
+        assert_eq!(decisions.len(), 1);
+        // The retry names the revision the second read returned and keeps
+        // the press's idempotency key.
+        assert_eq!(decisions[0].decision.expected_ledger_revision, 5);
+        assert_eq!(decisions[0].decision.request_id, request.request_id);
+    }
+
+    #[test]
+    fn test_memory_decision_gives_up_after_bounded_conflicts() {
+        let candidate = crate::memory_review::tests::candidate('a');
+        let request = MemoryCandidateDecisionUiRequest::promote(&candidate).unwrap();
+        let (runtime, gateway) = runtime_with_memory_review(vec![candidate], 10);
+
+        let error = runtime.decide_memory_candidate(request).unwrap_err();
+
+        assert!(error.to_string().contains("revision conflict"), "{error}");
+        assert_eq!(
+            *gateway.memory_list_calls.lock().unwrap(),
+            crate::memory_review::MEMORY_DECISION_ATTEMPTS
+        );
+        assert!(gateway.memory_decisions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_memory_decision_refuses_a_candidate_missing_from_the_queue() {
+        let request = MemoryCandidateDecisionUiRequest::dismiss(
+            &crate::memory_review::tests::candidate('a'),
+            "not useful",
+        )
+        .unwrap();
+        // The queue no longer holds the card the operator pressed.
+        let (runtime, gateway) =
+            runtime_with_memory_review(vec![crate::memory_review::tests::candidate('b')], 0);
+
+        let error = runtime.decide_memory_candidate(request).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("not in the project's review queue"),
+            "{error}"
+        );
+        assert!(gateway.memory_decisions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_memory_decision_without_a_gateway_fails_closed() {
+        let request =
+            MemoryCandidateDecisionUiRequest::promote(&crate::memory_review::tests::candidate('a'))
+                .unwrap();
+        assert!(DesktopRuntime::builder()
+            .build()
+            .decide_memory_candidate(request)
+            .is_err());
     }
 
     fn runtime_with_task_gateway() -> (DesktopRuntime, Arc<TestGovernedTaskGateway>) {

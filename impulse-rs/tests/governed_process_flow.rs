@@ -18,6 +18,7 @@ use impulse_ops::governed_task::{
     WorkerCompletionClaimInput,
 };
 use impulse_ops::memory_candidate::{AcceptedRunSourceAssurance, MemoryCandidateStatus};
+use impulse_ops::memory_wiring::{MemoryCandidateDecisionInput, MemoryCandidateDecisionKind};
 use impulse_ops::role_assignment::canonical_governed_builder_assignment;
 use impulse_ops::ProjectOpsSnapshot;
 use impulse_rs::client::DaemonClient;
@@ -568,7 +569,7 @@ async fn real_daemon_accepted_run_candidate_is_stable_across_replay_and_restart(
     let restarted_client = DaemonClient::new(restarted_socket);
     assert_eq!(
         restarted_client
-            .get_governed_task(project_id, accepted.id.clone())
+            .get_governed_task(project_id.clone(), accepted.id.clone())
             .await
             .unwrap(),
         Some(accepted)
@@ -579,8 +580,50 @@ async fn real_daemon_accepted_run_candidate_is_stable_across_replay_and_restart(
             .await
             .unwrap(),
     );
-    assert_eq!(restarted_snapshot.memory_candidates, vec![candidate]);
+    assert_eq!(
+        restarted_snapshot.memory_candidates,
+        vec![candidate.clone()]
+    );
     assert_eq!(std::fs::read(&genome_path).unwrap(), genome_before);
     assert_eq!(read_optional(&history_path), history_before);
+
+    // ADR-0020: a decided candidate stops counting as pending review, which
+    // is what the cockpit's Memory view and context tier read.
+    let pending_before = restarted_snapshot.context.pending_review_count;
+    assert!(pending_before >= 1);
+    let review = restarted_client
+        .list_memory_candidates(project_id.to_string())
+        .await
+        .unwrap();
+    restarted_client
+        .decide_memory_candidate(MemoryCandidateDecisionInput {
+            request_id: GovernedRequestId::try_new("flow-dismiss-candidate").unwrap(),
+            project_id: project_id.to_string(),
+            candidate_id: candidate.id.clone(),
+            decision: MemoryCandidateDecisionKind::Dismiss {
+                reason: "process flow fixture is not worth remembering".to_string(),
+            },
+            actor: GovernedActor {
+                kind: GovernedActorKind::Operator,
+                id: "flow-operator".to_string(),
+            },
+            expected_ledger_revision: review.ledger_revision,
+        })
+        .await
+        .unwrap();
+    let decided_snapshot: ProjectOpsSnapshot = ok_from_response(
+        restarted_client
+            .send(DaemonRequest::GetOpsSnapshot)
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        decided_snapshot.memory_candidates[0].status,
+        MemoryCandidateStatus::Dismissed { .. }
+    ));
+    assert_eq!(
+        decided_snapshot.context.pending_review_count,
+        pending_before - 1
+    );
     drop(restarted);
 }
