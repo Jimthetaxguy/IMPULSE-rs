@@ -24,9 +24,13 @@ pub const LAUNCH_PROBE_DEADLINE_MS: u64 = 20_000;
 /// The in-webview probe. It polls until the live bridge has replaced the
 /// manifest-only stubs and the local xterm script, addon, and stylesheet have
 /// loaded, or until the deadline passes, then sends one observation back.
+///
+/// The polling loop is awaited so the eval stays open until it has sent. Dioxus
+/// closes an eval's channel once the eval body settles, so an unawaited loop
+/// could lose its report on a slow launch ("eval has already ran").
 pub const LAUNCH_PROBE_SCRIPT: &str = concat!(
     r#"
-(async () => {
+await (async () => {
   const started = Date.now();
   const deadline = started + "#,
     "20000",
@@ -176,6 +180,8 @@ mod tests {
         assert!(LAUNCH_PROBE_SCRIPT.contains("window.Terminal"));
         assert!(LAUNCH_PROBE_SCRIPT.contains("window.FitAddon?.FitAddon"));
         assert!(LAUNCH_PROBE_SCRIPT.contains("dioxus.send(observed)"));
+        // The loop is awaited, so the eval body settles only after it sends.
+        assert!(LAUNCH_PROBE_SCRIPT.contains("await (async () => {"));
         // The stylesheet check keys off the shell's own asset tag.
         assert!(LAUNCH_PROBE_SCRIPT.contains(r#"data-impulse-terminal-asset="xterm-css""#));
     }
