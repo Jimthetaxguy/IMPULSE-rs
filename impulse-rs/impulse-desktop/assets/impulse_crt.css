@@ -1173,6 +1173,22 @@ body {
   font-family: var(--font-mono);
 }
 
+/* ADR-0020 operator review: Promote is the one warm affordance on the card;
+   the dismissal reason form sits under it, quiet until armed. */
+.memory-candidate-actions {
+  margin-top: 12px;
+}
+
+.memory-dismiss-confirmation {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 176, 80, 0.32);
+  background: rgba(255, 176, 80, 0.04);
+  font-size: 12px;
+}
+
 .memory-candidate-criteria {
   margin: 12px 0 0;
   padding-left: 18px;

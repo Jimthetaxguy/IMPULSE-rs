@@ -26,6 +26,7 @@ use impulse_ops::{
     MemorySummary, RetrievalSummary,
 };
 
+use crate::memory_review::{dismissal_reason_is_valid, MemoryCandidateDecisionUiRequest};
 use crate::theme::{artifact_status_class, artifact_status_label, format_count, usage_meter_pct};
 
 /// The five center-stage destinations reachable from the left-rail.
@@ -181,7 +182,12 @@ pub fn MemoryView(
     memory: MemorySummary,
     retrieval: RetrievalSummary,
     memory_candidates: Vec<AcceptedRunMemoryCandidate>,
+    on_decide: EventHandler<MemoryCandidateDecisionUiRequest>,
 ) -> Element {
+    let pending_candidates = memory_candidates
+        .iter()
+        .filter(|candidate| candidate.status.is_pending())
+        .count();
     let pct = usage_meter_pct(context.usage_fraction);
     let tier = if context.tier.is_empty() {
         "idle"
@@ -251,8 +257,8 @@ pub fn MemoryView(
                 }
                 StatCard {
                     label: "Candidates".to_string(),
-                    value: memory_candidates.len().to_string(),
-                    sub: "review-only accepted outcomes".to_string(),
+                    value: pending_candidates.to_string(),
+                    sub: format!("awaiting review · {} decided", memory_candidates.len() - pending_candidates),
                 }
             }
             section { class: "view-section memory-candidates", "data-source": "memory_candidates",
@@ -273,16 +279,17 @@ pub fn MemoryView(
                                     AcceptedRunSourceAssurance::CallerComposedEvidenceDeclaredOperator =>
                                         "caller-composed evidence · declared operator",
                                 };
-                                // ADR-0020 added the two decided variants. This
-                                // read-only view renders them; the operator
-                                // Promote/Dismiss controls are a separate lane.
+                                // ADR-0020: only a pending candidate offers
+                                // Promote/Dismiss; a decision is terminal.
                                 let status = match candidate.status {
                                     MemoryCandidateStatus::PendingReview => "Pending review — not stored in GENOME",
                                     MemoryCandidateStatus::Promoted { .. } => "Promoted — in the GENOME projection",
                                     MemoryCandidateStatus::Dismissed { .. } => "Dismissed — not stored in GENOME",
                                 };
+                                let review_candidate = candidate.clone();
                                 rsx! {
                                     article {
+                                        key: "{candidate.id}",
                                         class: "memory-candidate-card",
                                         "data-candidate-id": "{candidate.id}",
                                         div { class: "view-card-k", "{status}" }
@@ -309,6 +316,12 @@ pub fn MemoryView(
                                                 li { "{criterion}" }
                                             }
                                         }
+                                        if review_candidate.status.is_pending() {
+                                            MemoryCandidateReviewActions {
+                                                candidate: review_candidate,
+                                                on_decide,
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -328,6 +341,93 @@ pub fn MemoryView(
             InsightStream {
                 insights: context.recent_insights.clone(),
                 empty_note: "No insights captured yet this session.".to_string(),
+            }
+        }
+    }
+}
+
+/// Promote / Dismiss for one pending candidate (ADR-0020).
+///
+/// Promote is one press: the candidate already passed verification and an
+/// operator acceptance, and a promoted record can still be superseded later.
+/// Dismiss asks for a reason first, because that reason is the only surviving
+/// account of why an accepted outcome was kept out of project memory.
+///
+/// Neither press changes the card. It moves out of review when the daemon's
+/// next ops snapshot says the decision landed.
+#[component]
+pub fn MemoryCandidateReviewActions(
+    candidate: AcceptedRunMemoryCandidate,
+    on_decide: EventHandler<MemoryCandidateDecisionUiRequest>,
+) -> Element {
+    let mut dismiss_armed = use_signal(|| false);
+    let mut dismiss_draft = use_signal(String::new);
+    let promote_candidate = candidate.clone();
+    let dismiss_candidate = candidate.clone();
+    let draft = dismiss_draft();
+    let can_dismiss = dismissal_reason_is_valid(&draft);
+
+    rsx! {
+        div { class: "review-actions memory-candidate-actions",
+            button {
+                class: "invoke-button",
+                "data-memory-control": "promote",
+                onclick: move |_| {
+                    if let Some(request) = MemoryCandidateDecisionUiRequest::promote(&promote_candidate) {
+                        on_decide.call(request);
+                    }
+                },
+                "Promote to project memory"
+            }
+            button {
+                class: "invoke-button secondary",
+                "data-memory-control": "dismiss",
+                disabled: dismiss_armed(),
+                onclick: move |_| dismiss_armed.set(true),
+                "Dismiss"
+            }
+        }
+        if dismiss_armed() {
+            div {
+                class: "memory-dismiss-confirmation",
+                "data-memory-control": "dismiss-confirmation",
+                role: "alertdialog",
+                "aria-label": "Confirm memory candidate dismissal",
+                strong { "Dismiss keeps this outcome out of project memory for good." }
+                label { class: "workspace-field wide governed-rationale",
+                    span { "Why this outcome should not be remembered" }
+                    textarea {
+                        placeholder: "State why this result is not worth keeping",
+                        value: "{draft}",
+                        oninput: move |event| dismiss_draft.set(event.value()),
+                    }
+                }
+                div { class: "review-actions memory-candidate-actions",
+                    button {
+                        class: "invoke-button",
+                        "data-memory-control": "dismiss-confirm",
+                        disabled: !can_dismiss,
+                        onclick: move |_| {
+                            if let Some(request) =
+                                MemoryCandidateDecisionUiRequest::dismiss(&dismiss_candidate, &dismiss_draft())
+                            {
+                                on_decide.call(request);
+                                dismiss_armed.set(false);
+                                dismiss_draft.set(String::new());
+                            }
+                        },
+                        "Confirm dismissal"
+                    }
+                    button {
+                        class: "invoke-button secondary",
+                        "data-memory-control": "dismiss-cancel",
+                        onclick: move |_| {
+                            dismiss_armed.set(false);
+                            dismiss_draft.set(String::new());
+                        },
+                        "Cancel"
+                    }
+                }
             }
         }
     }

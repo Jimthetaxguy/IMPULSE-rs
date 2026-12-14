@@ -706,6 +706,8 @@ mod unix {
                 WorkbenchDaemonRequest::MutateGovernedTask { .. }
                     | WorkbenchDaemonRequest::PromoteGovernedOutcome { .. }
                     | WorkbenchDaemonRequest::DiscardGovernedStagedWorktree { .. }
+                    // A promotion writes durable project memory (ADR-0020).
+                    | WorkbenchDaemonRequest::DecideMemoryCandidate { .. }
             ) || matches!(
                 request,
                 // A supervisor permission change is operator-only (ADR-0018).
@@ -1226,6 +1228,37 @@ mod unix {
             let value = Self::ok_result(response)?;
             serde_json::from_value(value).map_err(|error| {
                 format!("parse governed staged-worktree discard acknowledgement: {error}")
+            })
+        }
+
+        fn list_memory_candidates(
+            &self,
+            request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest,
+        ) -> Result<impulse_ops::memory_wiring::MemoryCandidateReviewSnapshot, String> {
+            let response = self.send(&WorkbenchDaemonRequest::ListMemoryCandidates { request })?;
+            let value = Self::ok_result(response)?;
+            serde_json::from_value(value)
+                .map_err(|error| format!("parse memory candidate review queue: {error}"))
+        }
+
+        fn decide_memory_candidate(
+            &self,
+            request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest,
+        ) -> Result<impulse_ops::memory_wiring::DecideMemoryCandidateAck, String> {
+            // Validate before the round trip, as the discard producer does.
+            request
+                .decision
+                .validate()
+                .map_err(|error| format!("invalid memory candidate decision: {error}"))?;
+            // The decision carries its own request id, so a retried send after
+            // a lost response replays instead of deciding twice.
+            let response = self.send_acknowledged_with_read_timeout(
+                &WorkbenchDaemonRequest::DecideMemoryCandidate { request },
+                self.governed_producer_read_timeout,
+            )?;
+            let value = Self::ok_result(response)?;
+            serde_json::from_value(value).map_err(|error| {
+                format!("parse memory candidate decision acknowledgement: {error}")
             })
         }
 

@@ -38,6 +38,7 @@ pub const GOVERNED_TASK_MUTATE_COMMAND: &str = "governed_task_mutate";
 pub const LIST_WORKSPACES_COMMAND: &str = "list_workspaces";
 pub const MCP_DESCRIPTORS_COMMAND: &str = "mcp_descriptors";
 pub const MCP_INVOKE_COMMAND: &str = "mcp_invoke";
+pub const MEMORY_CANDIDATE_DECIDE_COMMAND: &str = "memory_candidate_decide";
 pub const NATIVE_ISLAND_REQUEST_COMMAND: &str = "native_island_request";
 pub const REGISTER_WORKSPACE_COMMAND: &str = "register_workspace";
 pub const REVIEW_DECISION_COMMAND: &str = "review_decision";
@@ -63,6 +64,7 @@ pub const HOST_INVOKE_COMMANDS: &[&str] = &[
     LIST_WORKSPACES_COMMAND,
     MCP_DESCRIPTORS_COMMAND,
     MCP_INVOKE_COMMAND,
+    MEMORY_CANDIDATE_DECIDE_COMMAND,
     NATIVE_ISLAND_REQUEST_COMMAND,
     REGISTER_WORKSPACE_COMMAND,
     REVIEW_DECISION_COMMAND,
@@ -243,6 +245,39 @@ async fn governed_staged_worktree_discard_runtime(
     })
     .await
     .map_err(|error| format!("governed discard command worker failed: {error}"))?
+}
+
+/// Promote or dismiss one accepted-run memory candidate (ADR-0020, protocol
+/// v10). The runtime reads the review queue for the current ledger revision
+/// first; the candidate card changes when the next ops snapshot arrives.
+#[cfg(feature = "legacy-tauri-runtime")]
+#[tauri::command]
+pub async fn memory_candidate_decide(
+    state: tauri::State<'_, DesktopShellState>,
+    request: crate::memory_review::MemoryCandidateDecisionUiRequest,
+) -> Result<impulse_ops::memory_wiring::DecideMemoryCandidateAck, String> {
+    memory_candidate_decide_runtime(std::sync::Arc::clone(&state.inner().runtime), request).await
+}
+
+#[cfg(not(feature = "legacy-tauri-runtime"))]
+pub async fn memory_candidate_decide(
+    state: &DesktopShellState,
+    request: crate::memory_review::MemoryCandidateDecisionUiRequest,
+) -> Result<impulse_ops::memory_wiring::DecideMemoryCandidateAck, String> {
+    memory_candidate_decide_runtime(std::sync::Arc::clone(&state.runtime), request).await
+}
+
+async fn memory_candidate_decide_runtime(
+    runtime: std::sync::Arc<DesktopRuntime>,
+    request: crate::memory_review::MemoryCandidateDecisionUiRequest,
+) -> Result<impulse_ops::memory_wiring::DecideMemoryCandidateAck, String> {
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .decide_memory_candidate(request)
+            .map_err(err_to_string)
+    })
+    .await
+    .map_err(|error| format!("memory review command worker failed: {error}"))?
 }
 
 #[cfg(feature = "legacy-tauri-runtime")]

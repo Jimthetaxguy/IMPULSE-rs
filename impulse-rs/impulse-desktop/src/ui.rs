@@ -435,6 +435,37 @@ const DESKTOP_EVENT_BRIDGE_SCRIPT: &str = concat!(
     }
   };
 
+  window.__impulseOpsBridge.decideMemoryCandidate = async (request) => {
+    if (!invoke) {
+      forward("bridge_status", { status: "memory_candidate_decision_failed", reason: "host invoke API unavailable" });
+      return null;
+    }
+    try {
+      // The candidate card moves out of review when the next ops_update
+      // arrives; the acknowledgement is not adopted as state.
+      const ack = await invoke("memory_candidate_decide", { request });
+      // The decision is durable even when the retrieval index did not
+      // update. Only this acknowledgement says so, so it is forwarded here.
+      if (ack?.index_error) {
+        forward("bridge_status", {
+          status: "memory_candidate_index_stale",
+          reason:
+            "The decision was saved, but the memory search index did not update (" +
+            String(ack.index_error) +
+            "). Run `impulse-rs memory-review reindex` to rebuild it.",
+        });
+      }
+      return ack;
+    } catch (error) {
+      forward("bridge_status", {
+        status: "memory_candidate_decision_failed",
+        reason: String(error),
+        request,
+      });
+      throw error;
+    }
+  };
+
   if (!listen) {
     markEventBridgeDegraded("host event API unavailable");
     await new Promise(() => {});
@@ -724,6 +755,12 @@ pub const GOVERNED_RERUN_PENDING_STATUS: &str = "governed_promotion_rerun_pendin
 /// checkout that just went away held the only ref to an accepted commit.
 pub const GOVERNED_UNREFERENCED_COMMIT_STATUS: &str = "governed_discard_unreferenced_commit";
 
+/// A memory decision was saved but the retrieval index did not follow it.
+pub const MEMORY_INDEX_STALE_STATUS: &str = "memory_candidate_index_stale";
+
+/// A memory Promote/Dismiss press did not land.
+pub const MEMORY_DECISION_FAILED_STATUS: &str = "memory_candidate_decision_failed";
+
 /// Which acknowledgement fact a [`GovernedAckNotice`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -877,6 +914,13 @@ impl BridgeStatusUpdate {
             GOVERNED_UNREFERENCED_COMMIT_STATUS => {
                 "Discarded staged worktree held the only ref to an accepted commit".to_string()
             }
+            MEMORY_INDEX_STALE_STATUS => {
+                "Memory decision saved; the search index needs a rebuild".to_string()
+            }
+            // Named before the revision-conflict arm, whose advice is about
+            // governed tasks. The runtime already re-reads the queue on a
+            // memory ledger conflict, so one that reaches here is persistent.
+            MEMORY_DECISION_FAILED_STATUS => "Memory review decision did not land".to_string(),
             // A revision conflict means this board is looking at a task the
             // daemon has already moved past — the operator's next action is to
             // refresh, not to debug a transport problem (review round 1 nit).
@@ -1686,6 +1730,23 @@ pub fn governed_discard_bridge_script(request: &GovernedStagedWorktreeDiscardReq
     return "degraded";
   }}
   return await bridge.discardGovernedStagedWorktree({payload});
+}})();"#
+    )
+}
+
+/// Drive the ADR-0020 memory candidate decision from the Memory view.
+pub fn memory_candidate_decision_bridge_script(
+    request: &crate::memory_review::MemoryCandidateDecisionUiRequest,
+) -> String {
+    let payload = serde_json::to_string(request).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        r#"(async () => {{
+  const bridge = window.__impulseOpsBridge;
+  if (!bridge?.decideMemoryCandidate) {{
+    console.warn("impulse memory review bridge unavailable");
+    return "degraded";
+  }}
+  return await bridge.decideMemoryCandidate({payload});
 }})();"#
     )
 }
@@ -3567,6 +3628,12 @@ pub fn DesktopShellWithSnapshot(
                                 memory: snapshot.memory.clone(),
                                 retrieval: snapshot.retrieval.clone(),
                                 memory_candidates: snapshot.memory_candidates.clone(),
+                                on_decide: move |request| {
+                                    let script = memory_candidate_decision_bridge_script(&request);
+                                    spawn(async move {
+                                        let _ = document::eval(&script).await;
+                                    });
+                                },
                             }
                         },
                         DesktopView::Review => rsx! {

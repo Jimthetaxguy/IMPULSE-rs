@@ -893,6 +893,12 @@ mod tests {
             impulse_ops::WorkbenchDaemonRequest::DiscardGovernedStagedWorktree { .. } => {
                 "DiscardGovernedStagedWorktree"
             }
+            impulse_ops::WorkbenchDaemonRequest::ListMemoryCandidates { .. } => {
+                "ListMemoryCandidates"
+            }
+            impulse_ops::WorkbenchDaemonRequest::DecideMemoryCandidate { .. } => {
+                "DecideMemoryCandidate"
+            }
             impulse_ops::WorkbenchDaemonRequest::GuardList => "GuardList",
             impulse_ops::WorkbenchDaemonRequest::GetConflictHistory => "GetConflictHistory",
             impulse_ops::WorkbenchDaemonRequest::ClearResolvedConflicts => "ClearResolvedConflicts",
@@ -1061,6 +1067,45 @@ mod tests {
                 },
             },
         );
+        assert_shared_request_compatible(
+            impulse_ops::WorkbenchDaemonRequest::ListMemoryCandidates {
+                request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {
+                    project_id: "demo".into(),
+                },
+            },
+        );
+        for decision in [
+            impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Promote,
+            impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Dismiss {
+                reason: "the summary overstates the change".into(),
+            },
+        ] {
+            assert_shared_request_compatible(
+                impulse_ops::WorkbenchDaemonRequest::DecideMemoryCandidate {
+                    request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest {
+                        decision: impulse_ops::memory_wiring::MemoryCandidateDecisionInput {
+                            request_id: impulse_ops::governed_task::GovernedRequestId::try_new(
+                                "request-decide-memory",
+                            )
+                            .unwrap(),
+                            project_id: "demo".into(),
+                            candidate_id:
+                                impulse_ops::memory_candidate::MemoryCandidateId::try_new(format!(
+                                    "memory-candidate-{}",
+                                    "a".repeat(64)
+                                ))
+                                .unwrap(),
+                            decision,
+                            actor: impulse_ops::governed_task::GovernedActor {
+                                kind: impulse_ops::governed_task::GovernedActorKind::Operator,
+                                id: "local-operator-ui".into(),
+                            },
+                            expected_ledger_revision: 2,
+                        },
+                    },
+                },
+            );
+        }
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::GuardList);
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::GetConflictHistory);
         assert_shared_request_compatible(

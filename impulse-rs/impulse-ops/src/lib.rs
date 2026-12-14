@@ -123,6 +123,16 @@ pub enum WorkbenchDaemonRequest {
     DiscardGovernedStagedWorktree {
         request: governed_wiring::GovernedStagedWorktreeDiscardRequest,
     },
+    /// Read the accepted-run memory review queue together with the ledger
+    /// revision a decision must name (ADR-0020). Read-only.
+    ListMemoryCandidates {
+        request: memory_wiring::ListMemoryCandidatesRequest,
+    },
+    /// Promote or dismiss one pending memory candidate (ADR-0020).
+    /// Operator-class only: a promotion writes durable project memory.
+    DecideMemoryCandidate {
+        request: memory_wiring::DecideMemoryCandidateRequest,
+    },
     GuardList,
     GetConflictHistory,
     ClearResolvedConflicts,
@@ -1608,6 +1618,30 @@ mod tests {
                     reason: "rejected".into(),
                 },
             },
+            WorkbenchDaemonRequest::ListMemoryCandidates {
+                request: memory_wiring::ListMemoryCandidatesRequest {
+                    project_id: "demo".into(),
+                },
+            },
+            WorkbenchDaemonRequest::DecideMemoryCandidate {
+                request: memory_wiring::DecideMemoryCandidateRequest {
+                    decision: memory_wiring::MemoryCandidateDecisionInput {
+                        request_id: request_id("request-memory"),
+                        project_id: "demo".into(),
+                        candidate_id: memory_candidate::MemoryCandidateId::try_new(format!(
+                            "memory-candidate-{}",
+                            "a".repeat(64)
+                        ))
+                        .unwrap(),
+                        decision: memory_wiring::MemoryCandidateDecisionKind::Promote,
+                        actor: governed_task::GovernedActor {
+                            kind: governed_task::GovernedActorKind::Operator,
+                            id: "local-operator-ui".into(),
+                        },
+                        expected_ledger_revision: 7,
+                    },
+                },
+            },
             WorkbenchDaemonRequest::GuardList,
             WorkbenchDaemonRequest::GetConflictHistory,
             WorkbenchDaemonRequest::ClearResolvedConflicts,
@@ -1661,6 +1695,12 @@ mod tests {
                 WorkbenchDaemonRequest::DiscardGovernedStagedWorktree { .. } => {
                     ("DiscardGovernedStagedWorktree", false)
                 }
+                WorkbenchDaemonRequest::ListMemoryCandidates { .. } => {
+                    ("ListMemoryCandidates", false)
+                }
+                WorkbenchDaemonRequest::DecideMemoryCandidate { .. } => {
+                    ("DecideMemoryCandidate", false)
+                }
                 WorkbenchDaemonRequest::GuardList => ("GuardList", true),
                 WorkbenchDaemonRequest::GetConflictHistory => ("GetConflictHistory", true),
                 WorkbenchDaemonRequest::ClearResolvedConflicts => ("ClearResolvedConflicts", true),
@@ -1672,7 +1712,7 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            28,
+            30,
             "every WorkbenchDaemonRequest variant is listed"
         );
     }

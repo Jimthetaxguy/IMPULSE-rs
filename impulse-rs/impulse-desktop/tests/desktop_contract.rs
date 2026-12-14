@@ -1369,6 +1369,12 @@ window.__TAURI__ = {{
         reason: {{ kind: "unsupported_submodules", path: "staged/.gitmodules" }},
         remedy: "discard and re-materialize the staged worktree"
       }};
+      if (command === "memory_candidate_decide") {{
+        if (args.request.candidate_id === "memory-candidate-refused") {{
+          throw new Error("memory candidate was already promoted; a review decision is terminal");
+        }}
+        return {{ outcome: {{ replayed: false }}, index_error: "index locked" }};
+      }}
       throw new Error(`unexpected invoke ${{command}}`);
     }}
   }},
@@ -1409,6 +1415,21 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   }});
   const refused = await window.__impulseOpsBridge.promoteGovernedOutcome({{ task_id: "staged-task" }});
   if (!refused.refused || refused.revision !== 7) throw new Error("lost unchanged refusal");
+  const decided = await window.__impulseOpsBridge.decideMemoryCandidate({{
+    candidate_id: "memory-candidate-ok",
+    decision: {{ kind: "promote" }}
+  }});
+  if (decided.index_error !== "index locked") throw new Error("lost memory decision ack");
+  let memoryFailure = null;
+  try {{
+    await window.__impulseOpsBridge.decideMemoryCandidate({{
+      candidate_id: "memory-candidate-refused",
+      decision: {{ kind: "promote" }}
+    }});
+  }} catch (error) {{
+    memoryFailure = String(error);
+  }}
+  if (!memoryFailure) throw new Error("a refused memory decision must reject");
   console.log(JSON.stringify({{ attrs, invoked, sent }}));
   process.exit(0);
 }})().catch((error) => {{
@@ -1468,6 +1489,32 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         .unwrap()
         .iter()
         .any(|message| message["payload"]["status"] == "governed_promotion_failed"));
+
+    // ADR-0020: the memory decision reaches the host under its command name,
+    // a saved-but-unindexed decision is surfaced, and a refusal is too.
+    let sent = smoke["sent"].as_array().unwrap();
+    assert!(smoke["invoked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|call| call["command"] == "memory_candidate_decide"
+            && call["args"]["request"]["candidate_id"] == "memory-candidate-ok"));
+    let stale = sent
+        .iter()
+        .find(|message| message["payload"]["status"] == "memory_candidate_index_stale")
+        .expect("an index error on a saved decision is forwarded");
+    assert!(stale["payload"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("index locked"));
+    let failed = sent
+        .iter()
+        .find(|message| message["payload"]["status"] == "memory_candidate_decision_failed")
+        .expect("a refused decision is forwarded");
+    assert!(failed["payload"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("a review decision is terminal"));
     assert_eq!(
         smoke["attrs"]["data-impulse-ops-bridge"],
         serde_json::Value::String("mounted".to_string())
@@ -3872,6 +3919,24 @@ fn test_staged_control_bridge_scripts_target_the_installed_bridge_entry_points()
     assert!(bootstrap.contains("governed_staged_worktree_discard"));
     assert!(bootstrap.contains("governed_promotion_failed"));
     assert!(bootstrap.contains("governed_discard_failed"));
+
+    let memory = impulse_desktop::ui::memory_candidate_decision_bridge_script(
+        &impulse_desktop::MemoryCandidateDecisionUiRequest {
+            request_id: gt::GovernedRequestId::try_new("ui-memory-promote-1").expect("request id"),
+            project_id: "impulse-rs".to_string(),
+            candidate_id: impulse_ops::memory_candidate::MemoryCandidateId::try_new(format!(
+                "memory-candidate-{}",
+                "a".repeat(64)
+            ))
+            .expect("candidate id"),
+            decision: impulse_ops::memory_wiring::MemoryCandidateDecisionKind::Promote,
+        },
+    );
+    assert!(memory.contains("bridge.decideMemoryCandidate"));
+    assert!(memory.contains("ui-memory-promote-1"));
+    assert!(bootstrap.contains("decideMemoryCandidate"));
+    assert!(bootstrap.contains("memory_candidate_decide"));
+    assert!(bootstrap.contains("memory_candidate_decision_failed"));
 }
 
 // ───────────────────────── review round 1 regressions ─────────────────────────
