@@ -25,9 +25,11 @@ pub const LAUNCH_PROBE_DEADLINE_MS: u64 = 20_000;
 /// manifest-only stubs and the local xterm script, addon, and stylesheet have
 /// loaded, or until the deadline passes, then sends one observation back.
 ///
-/// The polling loop is awaited so the eval stays open until it has sent. Dioxus
-/// closes an eval's channel once the eval body settles, so an unawaited loop
-/// could lose its report on a slow launch ("eval has already ran").
+/// The script pins its eval channel on `window` before it sends. Dioxus frees an
+/// eval's Rust side when the webview garbage-collects the JS channel, and that
+/// free can be handled before the Rust task reads the message already queued,
+/// so an unpinned probe could lose its report ("eval has already ran"). The
+/// probe runs once per opted-in launch, so the pinned channel costs nothing.
 pub const LAUNCH_PROBE_SCRIPT: &str = concat!(
     r#"
 await (async () => {
@@ -62,6 +64,7 @@ await (async () => {
       && observed.xterm_fit_addon
       && observed.xterm_css;
     if (ready || Date.now() >= deadline) {
+      window.__impulseLaunchProbeChannel = dioxus;
       dioxus.send(observed);
       return;
     }
@@ -180,8 +183,10 @@ mod tests {
         assert!(LAUNCH_PROBE_SCRIPT.contains("window.Terminal"));
         assert!(LAUNCH_PROBE_SCRIPT.contains("window.FitAddon?.FitAddon"));
         assert!(LAUNCH_PROBE_SCRIPT.contains("dioxus.send(observed)"));
-        // The loop is awaited, so the eval body settles only after it sends.
+        // The loop is awaited and the channel pinned, so a garbage
+        // collection cannot free the eval before Rust reads the report.
         assert!(LAUNCH_PROBE_SCRIPT.contains("await (async () => {"));
+        assert!(LAUNCH_PROBE_SCRIPT.contains("window.__impulseLaunchProbeChannel = dioxus;"));
         // The stylesheet check keys off the shell's own asset tag.
         assert!(LAUNCH_PROBE_SCRIPT.contains(r#"data-impulse-terminal-asset="xterm-css""#));
     }
