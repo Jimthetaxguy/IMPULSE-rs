@@ -14,6 +14,11 @@
 //! start). Fixed policies are fitted on `train`; every number printed is on
 //! `test` only.
 //!
+//! Pool coverage is printed beside the table: how many test tasks at least
+//! one fixed model passes, and which ones none does. Source: Where Zero
+//! Coverage Stops Binding (arXiv:2612.22896, abstract) finds routing gain is
+//! capped by items no pool member answers, so a selector cannot beat that line.
+//!
 //! Run: cargo run -p impulse-step-model --example selector_baselines -- runs.jsonl
 
 use serde::Deserialize;
@@ -90,6 +95,24 @@ fn best_fixed<'a>(train: impl Iterator<Item = &'a Run>) -> Option<String> {
                 .then(b.0.cmp(a.0))
         })
         .map(|(m, _)| m.to_string())
+}
+
+/// Test tasks with at least one fixed run: (tasks, covered, uncovered ids).
+/// A task is covered when any fixed model passes it.
+fn pool_coverage(runs: &[Run]) -> (usize, usize, Vec<String>) {
+    let mut any: BTreeMap<&str, bool> = BTreeMap::new();
+    for r in runs
+        .iter()
+        .filter(|r| r.split == "test" && r.policy.starts_with("fixed:"))
+    {
+        *any.entry(r.task_id.as_str()).or_default() |= r.pass;
+    }
+    let uncovered: Vec<String> = any
+        .iter()
+        .filter(|(_, p)| !**p)
+        .map(|(t, _)| t.to_string())
+        .collect();
+    (any.len(), any.len() - uncovered.len(), uncovered)
 }
 
 fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
@@ -186,6 +209,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r.p95_ms
         );
     }
+    let (tasks, covered, uncovered) = pool_coverage(&runs);
+    println!(
+        "pool coverage: {covered} of {tasks} test tasks pass on at least one fixed model; zero coverage: {}",
+        if uncovered.is_empty() {
+            "none".to_string()
+        } else {
+            uncovered.join(", ")
+        }
+    );
     for n in notes {
         println!("note: {n}");
     }
@@ -264,6 +296,16 @@ mod tests {
         d.retain(|r| !(r.task_id == "y" && r.policy == "current"));
         let (_, notes) = evaluate(&d);
         assert!(notes.iter().any(|n| n.contains("current selector: 1 of 2")));
+    }
+
+    #[test]
+    fn zero_coverage_lists_tasks_no_fixed_model_passes() {
+        let mut d = data();
+        assert_eq!(pool_coverage(&d), (2, 2, vec![]));
+        for r in d.iter_mut().filter(|r| r.task_id == "y") {
+            r.pass = false;
+        }
+        assert_eq!(pool_coverage(&d), (2, 1, vec!["y".to_string()]));
     }
 
     #[test]
