@@ -52,12 +52,17 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **10** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **11** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
-request/response decoding; an unknown request or response variant fails through the ordinary Serde
-or client error path. The reported number is observability, not negotiated compatibility.
+request/response decoding. When the daemon answers `Failed to parse request: unknown variant` for
+the request's own type, the CLI client sends `Ping` on the same connection (the daemon keeps
+reading after a parse error) and, if the reported version differs from its own, replaces the
+parse error with one that names both versions and how to restart the daemon from the current
+build. A same-version daemon's parse error, and an unknown response variant, still fail through the
+ordinary Serde or client error path. The reported number is observability, not negotiated
+compatibility.
 
 **Upgrading from v6:** v7 adds the connection-scoped `PresentOperatorCapability` request and makes
 `accepted` provenance-enforced (ADR-0018). Every accepted connection starts non-operator; presenting
