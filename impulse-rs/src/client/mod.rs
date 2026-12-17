@@ -100,6 +100,10 @@ where
     }
 }
 
+/// How long to wait for the daemon's version after it refused an unknown
+/// request, before showing its parse error as it came.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Whether the daemon's error says it has no request type named `request_type`.
 ///
 /// The daemon answers a line it cannot parse with
@@ -327,15 +331,16 @@ impl DaemonClient {
         // parse error that lists every request it does know. Ask it for its
         // version on the same connection (it keeps reading after a parse
         // error) so the caller learns what to do instead.
-        let daemon_version = match exchange_line(
+        let ping = exchange_line(
             &mut writer,
             &mut reader,
             &DaemonRequest::Ping,
             MAX_RESPONSE_SIZE,
-        )
-        .await
-        {
-            Ok(DaemonResponse::Ok { result }) => {
+        );
+        // Bounded on its own: if the version never comes, the parse error is
+        // still the best diagnosis and must not be lost to the overall timeout.
+        let daemon_version = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, ping).await {
+            Ok(Ok(DaemonResponse::Ok { result })) => {
                 result.get("protocol_version").and_then(|v| v.as_u64())
             }
             _ => return Ok(response),
@@ -1129,7 +1134,96 @@ mod tests {
             }
             other => panic!("expected the daemon's own error, received {other:?}"),
         }
+        let received = server.await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[1]["type"], "Ping", "the version was asked");
+    }
+
+    /// Answer one request with the daemon's real parse error for an unknown
+    /// `ListBlackboardEntries`, and return the halves so the caller decides
+    /// what happens next.
+    async fn refuse_as_unknown(
+        listener: tokio::net::UnixListener,
+    ) -> (
+        BufReader<tokio::io::ReadHalf<UnixStream>>,
+        tokio::io::WriteHalf<UnixStream>,
+    ) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let error = serde_json::from_str::<DaemonRequest>(r#"{"type":"ListBlackboardEntriesX"}"#)
+            .unwrap_err();
+        let message = format!("Failed to parse request: {error}")
+            .replace("ListBlackboardEntriesX", "ListBlackboardEntries");
+        let response = serde_json::json!({"type": "Error", "data": {"message": message}});
+        writer
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        (reader, writer)
+    }
+
+    fn assert_raw_parse_error(response: DaemonResponse) {
+        match response {
+            DaemonResponse::Error { message } => {
+                assert!(message.starts_with("Failed to parse request:"), "{message}")
+            }
+            other => panic!("expected the daemon's own error, received {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_daemon_that_closes_after_the_parse_error_keeps_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // Dropping both halves closes the connection before any Ping is read.
+        let server = tokio::spawn(async move { drop(refuse_as_unknown(listener).await) });
+
+        let client = DaemonClient::new(socket);
+        let response = client
+            .send(DaemonRequest::ListBlackboardEntries {
+                request: blackboard_list_request(),
+            })
+            .await
+            .unwrap();
         server.await.unwrap();
+        assert_raw_parse_error(response);
+    }
+
+    #[tokio::test]
+    async fn test_a_silent_version_probe_keeps_the_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut reader, writer) = refuse_as_unknown(listener).await;
+            // Read the Ping and never answer it.
+            let mut ping = String::new();
+            reader.read_line(&mut ping).await.unwrap();
+            let _ = done_rx.await;
+            drop(writer);
+            ping
+        });
+
+        let client = DaemonClient::new(socket);
+        let started = std::time::Instant::now();
+        let response = client
+            .send(DaemonRequest::ListBlackboardEntries {
+                request: blackboard_list_request(),
+            })
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= VERSION_PROBE_TIMEOUT, "{waited:?}");
+        assert!(waited < RESPONSE_TIMEOUT, "{waited:?}");
+        assert_raw_parse_error(response);
+        let _ = done_tx.send(());
+        assert!(server.await.unwrap().contains("Ping"));
     }
 
     #[tokio::test]
