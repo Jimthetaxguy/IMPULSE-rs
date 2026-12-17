@@ -225,4 +225,57 @@ mod tests {
             err_message(handle_blackboard_request(read_request(&project, "../x"), &state).await);
         assert!(message.contains("invalid blackboard task_id"), "{message}");
     }
+
+    #[tokio::test]
+    async fn test_a_request_waits_for_a_free_read_slot() {
+        let (_dir, state) = state();
+        let project = state.governed_project_id();
+        // Hold every slot: a fifth request has to wait for one.
+        let held = READ_SLOTS
+            .acquire_many(MAX_CONCURRENT_READS as u32)
+            .await
+            .unwrap();
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            let project = project.clone();
+            async move { handle_blackboard_request(list_request(&project), &state).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !waiting.is_finished(),
+            "a request ran while every read slot was taken"
+        );
+        drop(held);
+        let page: BlackboardEntryPage = serde_json::from_value(ok_result(
+            tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+                .await
+                .expect("the waiting request finishes once a slot frees")
+                .unwrap(),
+        ))
+        .unwrap();
+        assert!(!page.present);
+    }
+
+    #[tokio::test]
+    async fn test_a_newer_schema_is_reported_not_read() {
+        let (_dir, state) = state();
+        let project = state.governed_project_id();
+        let impulse_dir = state.storage().base_path().to_path_buf();
+        drop(Blackboard::open(&impulse_dir).unwrap());
+        let conn = rusqlite::Connection::open(crate::blackboard::db_path(&impulse_dir)).unwrap();
+        conn.pragma_update(None, "user_version", crate::blackboard::SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        let db = crate::blackboard::db_path(&impulse_dir);
+        let before = std::fs::read(&db).unwrap();
+
+        let message = err_message(handle_blackboard_request(list_request(&project), &state).await);
+        assert!(message.contains("newer than the supported"), "{message}");
+        let message =
+            err_message(handle_blackboard_request(read_request(&project, "k"), &state).await);
+        assert!(message.contains("newer than the supported"), "{message}");
+
+        // Neither request wrote to the file: no migration, purge or version change.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
 }

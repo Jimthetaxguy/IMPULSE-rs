@@ -340,6 +340,41 @@ mod tests {
     }
 
     #[test]
+    fn test_direct_mode_refuses_another_projects_id() {
+        let (_dir, state) = crate::state::test_support::state();
+        let own = state.governed_project_id();
+        assert_eq!(direct_project_id(&state, None).unwrap(), own);
+        assert_eq!(direct_project_id(&state, Some(own.clone())).unwrap(), own);
+        let message = direct_project_id(&state, Some("someone-else".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("not this project's"), "{message}");
+        assert!(message.contains(&own), "{message}");
+
+        // The CLI's direct path refuses it too, for both commands.
+        for action in [
+            BlackboardCommands::List {
+                prefix: None,
+                after: None,
+                limit: None,
+                project_id: Some("someone-else".into()),
+                json: true,
+            },
+            BlackboardCommands::Read {
+                key: "k".into(),
+                offset: 0,
+                limit: None,
+                pointer: None,
+                project_id: Some("someone-else".into()),
+                json: true,
+            },
+        ] {
+            let message = handle_direct(&state, action).unwrap_err().to_string();
+            assert!(message.contains("not this project's"), "{message}");
+        }
+    }
+
+    #[test]
     fn test_time_left_reads_naturally() {
         assert_eq!(time_left(None, 0), "never");
         assert_eq!(time_left(Some(30), 0), "in 30s");
