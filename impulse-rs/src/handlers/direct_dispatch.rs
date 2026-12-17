@@ -622,6 +622,10 @@ where
         Commands::MemoryReview { .. } => {
             anyhow::bail!(handlers::memory_review::DECISIONS_NEED_DAEMON);
         }
+        Commands::Blackboard { action } => {
+            handlers::blackboard::handle_direct(&state, action)
+                .context("Failed to read the blackboard")?;
+        }
         Commands::GovernedClaim { .. }
         | Commands::GovernedVerify { .. }
         | Commands::GovernedReview { .. }

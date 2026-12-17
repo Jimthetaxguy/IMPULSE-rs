@@ -24,8 +24,8 @@ proprietary runtime internals. Memory is a governed platform service, not the wh
 > the ADR-0017 loop contract, and Ion's read-only `document_read` tool for spreadsheets and Word
 > files. Worker claim, verifier evidence, supervisor judgment, and operator approval stay separate.
 >
-> **Still forming:** generalized role contracts, adapter capability negotiation, cockpit memory
-> promotion/dismissal controls, and stronger structural enforcement across runtimes. See
+> **Still forming:** generalized role contracts, adapter capability negotiation, multi-workspace
+> daemon routing, and stronger structural enforcement across runtimes. See
 > [`VISION.md`](VISION.md) for the live-versus-target boundary.
 
 ## Why
@@ -177,7 +177,8 @@ Promotion and dismissal (ADR-0020, protocol v10) are operator-class daemon reque
 `impulse-rs memory-review list` to see the queue, and `impulse-rs --daemon memory-review promote
 <id>` or `dismiss <id> --reason …` to decide one. A promotion appends to `MEMORY.jsonl`, regenerates
 `GENOME_PROJECTION.md`, and reindexes promoted records so Ion's `memory_search` (scope `promoted`)
-can retrieve them. The cockpit has no Promote/Dismiss button yet. Candidate staging never mutates
+can retrieve them. The cockpit's Memory view offers the same Promote and Dismiss on each pending
+card. Candidate staging never mutates
 `GENOME.md` or `HISTORY.jsonl`.
 Persisted request receipts make replay idempotent and the per-task daemon lock prevents concurrent
 duplicate producer execution. This is not crash-safe exactly-once execution: if the daemon exits

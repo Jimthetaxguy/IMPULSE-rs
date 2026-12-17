@@ -1,7 +1,8 @@
 #![cfg(unix)]
 
 //! Socket-level proof for the ADR-0019 staged endpoints (protocol v9) and the
-//! ADR-0020 memory review endpoints (protocol v10).
+//! ADR-0020 memory review endpoints (protocol v10), and the ADR-0023 blackboard
+//! reads (protocol v11).
 //!
 //! The in-process handler tests in `src/daemon/governed_wiring.rs` cover the
 //! producer outcomes. What can only be proven against a real daemon is the
@@ -555,5 +556,143 @@ async fn a_builder_socket_can_read_the_memory_queue_but_not_decide_it() {
     assert!(
         !repo.path().join(".impulse").join("MEMORY.jsonl").exists(),
         "a refused decision writes no memory"
+    );
+}
+
+fn blackboard_list(project_id: &str) -> DaemonRequest {
+    DaemonRequest::ListBlackboardEntries {
+        request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+            project_id: project_id.to_string(),
+            prefix: None,
+            after: None,
+            limit: None,
+        },
+    }
+}
+
+fn blackboard_read(project_id: &str, key: &str) -> DaemonRequest {
+    DaemonRequest::ReadBlackboardEntry {
+        request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest {
+            project_id: project_id.to_string(),
+            task_id: key.to_string(),
+            json_pointer: Some("/stdout".to_string()),
+            offset: 0,
+            limit: None,
+        },
+    }
+}
+
+/// ADR-0023 addendum (protocol v11): a connection that never presents the
+/// operator capability can page and read the blackboard, the daemon never
+/// creates the file to answer, and a request for another project is refused
+/// rather than answered from this one's state.
+#[tokio::test]
+async fn a_builder_socket_can_read_the_blackboard_and_the_daemon_never_creates_it() {
+    let (repo, project_id, _oid) = init_project();
+    let (_daemon, socket) = start_daemon(repo.path());
+    let impulse_dir = repo.path().join(".impulse");
+
+    let mut before = raw_exchange(
+        &socket,
+        vec![
+            blackboard_list(&project_id),
+            blackboard_read(&project_id, "spill:abc"),
+        ],
+    )
+    .await
+    .into_iter();
+    let page: impulse_ops::blackboard_wiring::BlackboardEntryPage =
+        ok_from_response(before.next().unwrap());
+    assert!(!page.present);
+    let read: impulse_ops::blackboard_wiring::BlackboardReadResponse =
+        ok_from_response(before.next().unwrap());
+    assert!(read.entry.is_none());
+    assert!(
+        !impulse_rs::blackboard::db_path(&impulse_dir).exists(),
+        "a read must not create the blackboard"
+    );
+
+    // An agent stores a spill the way the ADR-0023 tools do.
+    impulse_rs::blackboard::Blackboard::open(&impulse_dir)
+        .unwrap()
+        .put(impulse_rs::blackboard::NewEntry {
+            task_id: "spill:abc",
+            payload: br#"{"stdout":"hello from the spill","exit":0}"#,
+            content_type: "application/json",
+            ttl_seconds: Some(3_600),
+            metadata: serde_json::json!({"tool": "bash_exec"}),
+        })
+        .unwrap();
+
+    let mut after = raw_exchange(
+        &socket,
+        vec![
+            blackboard_list(&project_id),
+            blackboard_read(&project_id, "spill:abc"),
+            blackboard_list("some-other-project"),
+        ],
+    )
+    .await
+    .into_iter();
+    let page: impulse_ops::blackboard_wiring::BlackboardEntryPage =
+        ok_from_response(after.next().unwrap());
+    assert!(page.present);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].task_id, "spill:abc");
+    assert_eq!(page.entries[0].metadata["tool"], "bash_exec");
+    let read: impulse_ops::blackboard_wiring::BlackboardReadResponse =
+        ok_from_response(after.next().unwrap());
+    let window = read.entry.expect("the spill is live");
+    // A string value comes back as its text, the way `blackboard_fetch` returns it.
+    assert_eq!(window.content, "hello from the spill");
+    assert_eq!(window.json_pointer.as_deref(), Some("/stdout"));
+    let refused = after.next().unwrap();
+    let message = error_message(&refused);
+    assert!(
+        message.contains("not this daemon's project"),
+        "got: {message}"
+    );
+    assert!(message.contains(&project_id), "got: {message}");
+
+    // The typed client and the CLI's daemon path agree with the raw socket.
+    let client = DaemonClient::new(socket.clone());
+    let page = client
+        .list_blackboard_entries(
+            impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+                project_id: project_id.clone(),
+                prefix: Some("spill:".into()),
+                after: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert!(page.next_after.is_none());
+
+    let cli = Command::new(IMPULSE_BIN)
+        .arg("-c")
+        .arg(&impulse_dir)
+        .args([
+            "--daemon",
+            "blackboard",
+            "read",
+            "spill:abc",
+            "--pointer",
+            "/stdout",
+        ])
+        .current_dir(repo.path())
+        .env("IMPULSE_PROJECT_ID", &project_id)
+        .env("IMPULSE_SOCKET_PATH", &socket)
+        .output()
+        .expect("the CLI must launch");
+    assert!(
+        cli.status.success(),
+        "blackboard read failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cli.stdout).trim(),
+        "hello from the spill"
     );
 }

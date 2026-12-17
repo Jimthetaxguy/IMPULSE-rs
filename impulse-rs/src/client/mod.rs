@@ -643,6 +643,33 @@ impl DaemonClient {
         .await
     }
 
+    /// Page the project's blackboard entries in key order (ADR-0023, protocol
+    /// v11). Metadata only; `read_blackboard_entry` fetches content.
+    pub async fn list_blackboard_entries(
+        &self,
+        request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest,
+    ) -> Result<impulse_ops::blackboard_wiring::BlackboardEntryPage> {
+        self.governed_response(
+            DaemonRequest::ListBlackboardEntries { request },
+            "list blackboard entries",
+            RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Read one window of one live blackboard entry (ADR-0023, protocol v11).
+    pub async fn read_blackboard_entry(
+        &self,
+        request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest,
+    ) -> Result<impulse_ops::blackboard_wiring::BlackboardReadResponse> {
+        self.governed_response(
+            DaemonRequest::ReadBlackboardEntry { request },
+            "read blackboard entry",
+            RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn chat(
         &self,
         session_id: String,
@@ -982,6 +1009,23 @@ mod tests {
             DaemonRequest::ListMemoryCandidates {
                 request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {
                     project_id: "project-a".to_string(),
+                },
+            },
+            DaemonRequest::ListBlackboardEntries {
+                request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+                    project_id: "project-a".to_string(),
+                    prefix: None,
+                    after: None,
+                    limit: None,
+                },
+            },
+            DaemonRequest::ReadBlackboardEntry {
+                request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest {
+                    project_id: "project-a".to_string(),
+                    task_id: "spill:abc".to_string(),
+                    json_pointer: None,
+                    offset: 0,
+                    limit: None,
                 },
             },
         ] {

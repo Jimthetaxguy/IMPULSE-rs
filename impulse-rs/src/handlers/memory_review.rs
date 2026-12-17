@@ -32,7 +32,7 @@ pub(crate) const DECISIONS_NEED_DAEMON: &str =
 /// Project id for the review queue: explicit, then `IMPULSE_PROJECT_ID`, then
 /// the current directory's name sanitized the way the daemon derives it. A
 /// wrong guess is refused by the daemon with the id it expected.
-fn review_project_id(explicit: Option<String>) -> Result<String> {
+pub(crate) fn review_project_id(explicit: Option<String>) -> Result<String> {
     if let Some(project_id) = explicit
         .or_else(|| std::env::var("IMPULSE_PROJECT_ID").ok())
         .filter(|value| !value.trim().is_empty())

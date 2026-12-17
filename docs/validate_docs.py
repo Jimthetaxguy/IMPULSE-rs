@@ -102,8 +102,10 @@ CONTRACT_REQUIRED_MARKERS = {
         DURABLE_ROADMAP_MARKER,
     ],
     DOCS_DIR / "IPC-PROTOCOL.md": [
-        "**Protocol version: 10**",
-        '"protocol_version": 10',
+        "**Protocol version: 11**",
+        '"protocol_version": 11',
+        "### v11 — Blackboard read endpoint",
+        "### v10 — Memory review endpoint",
         "### v9 — Daemon governed wiring",
         "### v8 — Builder staged-worktree world scope",
         "### v7 — Socket actor provenance",

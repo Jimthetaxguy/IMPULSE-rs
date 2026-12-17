@@ -6,10 +6,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub mod agent_registry;
+/// ADR-0020 promotion/dismissal wire contract (request types only).
+pub mod blackboard_wiring;
 pub mod governed_task;
 pub mod governed_wiring;
 pub mod memory_candidate;
-/// ADR-0020 promotion/dismissal wire contract (request types only).
 pub mod memory_wiring;
 pub mod operator_capability;
 pub mod role_assignment;
@@ -26,7 +27,9 @@ pub mod role_assignment;
 /// carry `replayed` plus a reservation's `pending_rerun_reason`.
 /// v10 (ADR-0020) adds `ListMemoryCandidates` and the operator-class
 /// `DecideMemoryCandidate` review endpoints.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 10;
+/// v11 (ADR-0023 addendum) adds the read-only `ListBlackboardEntries` and
+/// `ReadBlackboardEntry` endpoints.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 11;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
@@ -132,6 +135,15 @@ pub enum WorkbenchDaemonRequest {
     /// Operator-class only: a promotion writes durable project memory.
     DecideMemoryCandidate {
         request: memory_wiring::DecideMemoryCandidateRequest,
+    },
+    /// Page through live blackboard entries, metadata only (ADR-0023).
+    /// Read-only.
+    ListBlackboardEntries {
+        request: blackboard_wiring::ListBlackboardEntriesRequest,
+    },
+    /// Read one window of one live blackboard entry (ADR-0023). Read-only.
+    ReadBlackboardEntry {
+        request: blackboard_wiring::ReadBlackboardEntryRequest,
     },
     GuardList,
     GetConflictHistory,
@@ -1642,6 +1654,23 @@ mod tests {
                     },
                 },
             },
+            WorkbenchDaemonRequest::ListBlackboardEntries {
+                request: blackboard_wiring::ListBlackboardEntriesRequest {
+                    project_id: "demo".into(),
+                    prefix: Some("spill:".into()),
+                    after: None,
+                    limit: Some(20),
+                },
+            },
+            WorkbenchDaemonRequest::ReadBlackboardEntry {
+                request: blackboard_wiring::ReadBlackboardEntryRequest {
+                    project_id: "demo".into(),
+                    task_id: "spill:abc".into(),
+                    json_pointer: Some("/results/0".into()),
+                    offset: 0,
+                    limit: None,
+                },
+            },
             WorkbenchDaemonRequest::GuardList,
             WorkbenchDaemonRequest::GetConflictHistory,
             WorkbenchDaemonRequest::ClearResolvedConflicts,
@@ -1701,6 +1730,12 @@ mod tests {
                 WorkbenchDaemonRequest::DecideMemoryCandidate { .. } => {
                     ("DecideMemoryCandidate", false)
                 }
+                WorkbenchDaemonRequest::ListBlackboardEntries { .. } => {
+                    ("ListBlackboardEntries", false)
+                }
+                WorkbenchDaemonRequest::ReadBlackboardEntry { .. } => {
+                    ("ReadBlackboardEntry", false)
+                }
                 WorkbenchDaemonRequest::GuardList => ("GuardList", true),
                 WorkbenchDaemonRequest::GetConflictHistory => ("GetConflictHistory", true),
                 WorkbenchDaemonRequest::ClearResolvedConflicts => ("ClearResolvedConflicts", true),
@@ -1712,7 +1747,7 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            30,
+            32,
             "every WorkbenchDaemonRequest variant is listed"
         );
     }

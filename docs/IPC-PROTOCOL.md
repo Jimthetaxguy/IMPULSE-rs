@@ -1,7 +1,7 @@
 # Impulse IPC Protocol
 
 > Unix domain socket protocol between Impulse daemon and clients (GUI, CLI `--daemon` mode).
-> **Protocol version: 10** — see [Version section](#protocol-version) for upgrade notes.
+> **Protocol version: 11** — see [Version section](#protocol-version) for upgrade notes.
 
 ---
 
@@ -68,6 +68,10 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v10:** v11 (ADR-0023 addendum) adds `ListBlackboardEntries` and
+`ReadBlackboardEntry`, read-only requests open to any connection that page the project's
+blackboard and read one window of one entry. Nothing else changes; an older client is unaffected.
 
 **Upgrading from v9:** v10 (ADR-0020) adds `ListMemoryCandidates`, a read-only review-queue
 request open to any connection, and `DecideMemoryCandidate`, which promotes or dismisses one
@@ -222,6 +226,29 @@ reads the file — see ADR-0018.
 `expected_ledger_revision`, and stamps `authentication` from the connection class. A promotion
 that leaves the retrieval index dirty is followed by a best-effort reindex of promoted records; its
 result is `indexed_records`, or `index_error` if the reindex failed after the decision committed.
+
+### Blackboard (read-only)
+
+| Request | Data | Since | Description |
+|---------|------|-------|-------------|
+| `ListBlackboardEntries` | `{request: {project_id, prefix?, after?, limit?}}` | v11 | Live entries in key order, metadata only: `{project_id, present, entries: [{task_id, content_type, bytes, created_at, expires_at?, metadata}], next_after?}` |
+| `ReadBlackboardEntry` | `{request: {project_id, task_id, json_pointer?, offset?, limit?}}` | v11 | One window of one live entry: `{project_id, task_id, entry?: {...summary, sha256, json_pointer?, content, total_bytes, offset, next_offset?}}` |
+
+Both are reads of the ADR-0023 blackboard and are open to every connection class: the rows are
+same-user project state that any agent in the project can already read through the file. The
+daemon opens the store read-only: it never creates `blackboard.db`, writes its schema or purges
+expired rows to answer. A project with no blackboard answers `present: false`, and a missing or
+expired key answers with no `entry`. At most four lists or reads run at once; later ones wait. `project_id` must name the daemon's own project, or the
+request is refused with the id the daemon serves.
+
+- **List.** `prefix` is literal (no wildcards) and uses the key charset `[A-Za-z0-9._:-]`.
+  `limit` defaults to 50 and is at most 200. Pass `next_after` back as `after` for the next page.
+- **Read.** The window is at most 8192 bytes (the default). `json_pointer` (RFC 6901, at most 1024
+  bytes) selects a value inside a JSON payload first; a string value comes back as its text.
+  `offset` and `next_offset` count bytes of the payload or of the selected value. `sha256` is of
+  the whole stored payload.
+- **Content is untrusted.** It is tool output as stored, not scanned by the guard on the way out. A
+  client that puts it in front of a model should frame it as untrusted, as Ion's wire layer does.
 
 **Staged world scope (v9).** A registration carrying `world_scope: "staged_authoritative"` is an
 operator-initiated launch: the daemon materializes `<workspace>/.impulse/worktrees/<task id>` from
@@ -545,7 +572,7 @@ All responses use the `DaemonResponse` enum.
 Contains the result as a JSON value. The structure depends on the request.
 
 ```json
-{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 10}}}
+{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 11}}}
 ```
 
 ### Error
@@ -640,6 +667,16 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 ---
 
 ## Changelog
+
+### v11 — Blackboard read endpoint
+
+Added 2026-12-17 (ADR-0023 addendum):
+
+- `ListBlackboardEntries` and `ReadBlackboardEntry` request variants, both read-only and open to
+  every connection class.
+- CLI `impulse-rs blackboard list|read`, direct or with `--daemon`. Text output replaces control
+  characters so stored escape sequences cannot drive the terminal; `--json` returns content as
+  stored.
 
 ### v10 — Memory review endpoint
 
