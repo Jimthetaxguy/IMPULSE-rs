@@ -61,6 +61,16 @@ pub const ION_DEFAULT_MAX_TOOL_CALLS: usize = 50;
 /// that keeps turns small and affordable, not a last-resort guard against
 /// provider rejection.
 pub const ION_DEFAULT_MAX_CONTEXT_CHARS: usize = 200_000;
+/// Default token budget for one Ion tool-loop exchange: every input, cached
+/// input, and output token the provider reports, summed across rounds.
+///
+/// A runaway guard, not a working limit. The context budget above keeps one
+/// round's history near 50-100k tokens (characters-per-token runs from ~2
+/// for dense JSON to ~4 for prose), and ten such rounds plus the system
+/// prompt, tool schemas, and replies stay under a million. Two million leaves
+/// that whole range untripped while still stopping a loop that has gone far
+/// past anything a normal exchange spends.
+pub const ION_DEFAULT_MAX_TOKENS: u64 = 2_000_000;
 
 /// Claim cycles a governed Builder may spend on one task (ADR-0019 rule 6).
 pub const GOVERNED_BUILDER_MAX_CLAIM_CYCLES: usize = 5;
@@ -120,6 +130,30 @@ pub struct LoopBudget {
     /// `None` disables the cap. Must be non-zero when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls: Option<usize>,
+    /// Provider-reported tokens the whole run may spend: input, cached input
+    /// (written and read), and output, summed across every round. `None`
+    /// disables the cap. Must be non-zero when set.
+    ///
+    /// Checked after each round's usage arrives, so it bounds what the loop
+    /// *starts*, not what one round can cost: the round that crosses the
+    /// line has already been paid for. When that round asked for tools, the
+    /// loop trips before running them; when it was the final answer, the
+    /// answer is kept, because discarding a reply that has already been paid
+    /// for saves nothing (see [`LoopBreaker::observe_usage`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Estimated spend the whole run may reach, in millionths of a US
+    /// dollar. Integer micro-dollars keep the budget exact and comparable
+    /// (`Eq`), and one micro-dollar is far below any single request's cost.
+    /// `None` disables the cap. Must be non-zero when set.
+    ///
+    /// Enforced like [`LoopBudget::max_tokens`]. The price of each round is
+    /// the caller's business (ADR-0017 rule 6: no provider types here); the
+    /// breaker only sums what it is told. A round whose model has no known
+    /// price cannot be counted, so with this cap set such a round trips
+    /// [`LoopTrip::UnpricedModel`] instead of running uncounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_micro_usd: Option<u64>,
 }
 
 impl LoopBudget {
@@ -132,6 +166,11 @@ impl LoopBudget {
             max_same_error_streak: Some(ION_DEFAULT_SAME_ERROR_STREAK),
             max_context_chars: Some(ION_DEFAULT_MAX_CONTEXT_CHARS),
             max_tool_calls: Some(ION_DEFAULT_MAX_TOOL_CALLS),
+            max_tokens: Some(ION_DEFAULT_MAX_TOKENS),
+            // Off by default: a money cap needs a price for every model the
+            // loop might call, and only the operator knows what their local
+            // or negotiated models cost. Set it in config.json.
+            max_cost_micro_usd: None,
         }
     }
 
@@ -146,7 +185,8 @@ impl LoopBudget {
     /// claim records, not the Builder's conversation, so it has no history to
     /// measure or compact. So is the tool-call cap, and leaving it `None`
     /// also keeps the serialized budget, and with it every stored
-    /// `loop_report_digest`, unchanged.
+    /// `loop_report_digest`, unchanged. The token and money caps stay `None`
+    /// for both reasons: the daemon never sees the Builder's model usage.
     pub fn governed_builder() -> Self {
         Self {
             max_rounds: GOVERNED_BUILDER_MAX_CLAIM_CYCLES,
@@ -155,6 +195,8 @@ impl LoopBudget {
             max_same_error_streak: Some(GOVERNED_BUILDER_SAME_FAILURE_STREAK),
             max_context_chars: None,
             max_tool_calls: None,
+            max_tokens: None,
+            max_cost_micro_usd: None,
         }
     }
 
@@ -228,6 +270,10 @@ pub enum LoopContractError {
     ZeroContextBudget { name: String },
     #[error("loop contract '{name}' tool-call budget must be non-zero when set")]
     ZeroToolCallBudget { name: String },
+    #[error("loop contract '{name}' token budget must be non-zero when set")]
+    ZeroTokenBudget { name: String },
+    #[error("loop contract '{name}' money budget must be non-zero when set")]
+    ZeroSpendBudget { name: String },
 }
 
 impl LoopContract {
@@ -281,6 +327,16 @@ impl LoopContract {
                 name: self.name.clone(),
             });
         }
+        if self.budget.max_tokens == Some(0) {
+            return Err(LoopContractError::ZeroTokenBudget {
+                name: self.name.clone(),
+            });
+        }
+        if self.budget.max_cost_micro_usd == Some(0) {
+            return Err(LoopContractError::ZeroSpendBudget {
+                name: self.name.clone(),
+            });
+        }
         Ok(())
     }
 }
@@ -317,6 +373,31 @@ pub enum LoopTrip {
     /// The run had already executed [`LoopBudget::max_tool_calls`] tool
     /// calls when the model requested another; that call did not run.
     ToolCallBudget { calls: usize },
+    /// The run had spent `tokens` provider-reported tokens, at or over
+    /// [`LoopBudget::max_tokens`] (`limit`), and the model asked for more
+    /// work; the requested tools did not run.
+    TokenBudget { tokens: u64, limit: u64 },
+    /// The run's estimated spend reached [`LoopBudget::max_cost_micro_usd`]
+    /// (`limit`) and the model asked for more work; the requested tools did
+    /// not run. Both amounts are micro-dollars.
+    SpendBudget { micro_usd: u64, limit: u64 },
+    /// A money cap is set but `model` has no known price, so the round could
+    /// not be counted against it. Raised before the provider is called when
+    /// the requested model is unpriced, so no uncounted spend happens.
+    UnpricedModel { model: String },
+}
+
+/// Renders micro-dollars as dollars for trip and report messages, rounding
+/// up to the cent above a cent and to four places below it, so a small
+/// spend never displays as `$0.00`.
+pub fn format_micro_usd(micro_usd: u64) -> String {
+    if micro_usd >= 10_000 {
+        let cents = micro_usd.div_ceil(10_000);
+        format!("${}.{:02}", cents / 100, cents % 100)
+    } else {
+        let hundredths_of_cents = micro_usd.div_ceil(100);
+        format!("$0.{hundredths_of_cents:04}")
+    }
 }
 
 impl fmt::Display for LoopTrip {
@@ -351,6 +432,20 @@ impl fmt::Display for LoopTrip {
             LoopTrip::ToolCallBudget { calls } => write!(
                 f,
                 "tool-call budget of {calls} spent; the next requested call did not run"
+            ),
+            LoopTrip::TokenBudget { tokens, limit } => write!(
+                f,
+                "token budget of {limit} spent ({tokens} tokens used); the requested tools did not run"
+            ),
+            LoopTrip::SpendBudget { micro_usd, limit } => write!(
+                f,
+                "money budget of {} spent (about {} used); the requested tools did not run",
+                format_micro_usd(*limit),
+                format_micro_usd(*micro_usd)
+            ),
+            LoopTrip::UnpricedModel { model } => write!(
+                f,
+                "a money budget is set but model '{model}' has no known price, so its spend cannot be counted"
             ),
         }
     }
@@ -408,6 +503,22 @@ pub struct LoopReport {
     /// and every stored `loop_report_digest` stay byte-identical.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub calls_by_tool: std::collections::BTreeMap<String, usize>,
+    /// Provider-reported tokens the run spent: input, cached input, and
+    /// output across every round that returned. Omitted when zero, which
+    /// keeps governed reports (the daemon sees no model usage) and every
+    /// stored `loop_report_digest` byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tokens_used: u64,
+    /// Estimated spend of the rounds whose model had a known price, in
+    /// micro-dollars, rounded up per round. An estimate from list prices,
+    /// not a bill. Omitted when zero, as `tokens_used`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cost_micro_usd: u64,
+    /// Rounds whose model had no known price, so `cost_micro_usd` leaves
+    /// them out. Non-zero only when no money cap was set (with one set, an
+    /// unpriced round trips instead). Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpriced_rounds: usize,
     pub elapsed_ms: u64,
 }
 
@@ -415,6 +526,23 @@ pub struct LoopReport {
 /// wire form (and therefore out of any digest over it) when they are zero.
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// [`is_zero`] for the `u64` token and spend totals.
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One model round's usage, as the breaker needs to see it. The caller
+/// turns its provider's usage report into this (ADR-0017 rule 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundUsage {
+    /// Every token the provider reported for the round: input, cached input
+    /// written and read, and output.
+    pub tokens: u64,
+    /// The round's estimated cost in micro-dollars, or `None` when its model
+    /// has no known price.
+    pub cost_micro_usd: Option<u64>,
 }
 
 /// Outcome of one executed tool call, as the breaker needs to see it.
@@ -446,6 +574,9 @@ pub struct LoopBreaker {
     repeated_round_streak: usize,
     compactions: usize,
     calls_by_tool: std::collections::BTreeMap<String, usize>,
+    tokens_used: u64,
+    cost_micro_usd: u64,
+    unpriced_rounds: usize,
 }
 
 impl LoopBreaker {
@@ -466,6 +597,9 @@ impl LoopBreaker {
             repeated_round_streak: 0,
             compactions: 0,
             calls_by_tool: std::collections::BTreeMap::new(),
+            tokens_used: 0,
+            cost_micro_usd: 0,
+            unpriced_rounds: 0,
         }
     }
 
@@ -488,6 +622,67 @@ impl LoopBreaker {
     /// the breaker only counts it so the report is complete.
     pub fn observe_compaction(&mut self) {
         self.compactions += 1;
+    }
+
+    /// Tokens the run has spent so far.
+    pub fn tokens_used(&self) -> u64 {
+        self.tokens_used
+    }
+
+    /// Estimated micro-dollars the run has spent so far.
+    pub fn cost_micro_usd(&self) -> u64 {
+        self.cost_micro_usd
+    }
+
+    /// Trips when a money cap is set and the model about to be called has no
+    /// known price. Call it before each provider request, so a round that
+    /// could not be counted against the cap never starts.
+    pub fn admit_model(&self, model: &str, priced: bool) -> Result<(), LoopTrip> {
+        if self.contract.budget.max_cost_micro_usd.is_some() && !priced {
+            return Err(LoopTrip::UnpricedModel {
+                model: model.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Records one model round's usage and returns a trip when the run's
+    /// token or money budget is now spent (at or over its limit), or when a
+    /// money cap is set and the round could not be priced.
+    ///
+    /// The round has already happened, so the trip is advice about what
+    /// comes next: a caller whose round asked for tools must stop before
+    /// running them, while a caller holding the final answer may keep it.
+    /// Either way the totals land in the report.
+    pub fn observe_usage(&mut self, model: &str, usage: RoundUsage) -> Option<LoopTrip> {
+        self.tokens_used = self.tokens_used.saturating_add(usage.tokens);
+        match usage.cost_micro_usd {
+            Some(cost) => self.cost_micro_usd = self.cost_micro_usd.saturating_add(cost),
+            None => self.unpriced_rounds += 1,
+        }
+        let budget = &self.contract.budget;
+        if let Some(limit) = budget.max_tokens {
+            if self.tokens_used >= limit {
+                return Some(LoopTrip::TokenBudget {
+                    tokens: self.tokens_used,
+                    limit,
+                });
+            }
+        }
+        if let Some(limit) = budget.max_cost_micro_usd {
+            if usage.cost_micro_usd.is_none() {
+                return Some(LoopTrip::UnpricedModel {
+                    model: model.to_string(),
+                });
+            }
+            if self.cost_micro_usd >= limit {
+                return Some(LoopTrip::SpendBudget {
+                    micro_usd: self.cost_micro_usd,
+                    limit,
+                });
+            }
+        }
+        None
     }
 
     /// Admits the next model round, returning its zero-based index, or trips
@@ -613,6 +808,9 @@ impl LoopBreaker {
             tool_calls_interrupted: self.dispatched.saturating_sub(self.tool_calls),
             compactions: self.compactions,
             calls_by_tool: self.calls_by_tool.clone(),
+            tokens_used: self.tokens_used,
+            cost_micro_usd: self.cost_micro_usd,
+            unpriced_rounds: self.unpriced_rounds,
             elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         }
     }
@@ -689,6 +887,8 @@ mod tests {
                 max_same_error_streak: same_error,
                 max_context_chars: None,
                 max_tool_calls: None,
+                max_tokens: None,
+                max_cost_micro_usd: None,
             },
         }
     }
@@ -722,6 +922,8 @@ mod tests {
             max_same_error_streak: None,
             max_context_chars: None,
             max_tool_calls: None,
+            max_tokens: None,
+            max_cost_micro_usd: None,
         };
         let json = serde_json::to_string(&original).unwrap();
         assert!(
@@ -758,6 +960,17 @@ mod tests {
                 streak: 2,
                 signature: "no such file".into(),
             },
+            LoopTrip::TokenBudget {
+                tokens: 2_000_100,
+                limit: 2_000_000,
+            },
+            LoopTrip::SpendBudget {
+                micro_usd: 1_500_250,
+                limit: 1_500_000,
+            },
+            LoopTrip::UnpricedModel {
+                model: "local-llama".into(),
+            },
         ];
         for original in variants {
             let json = serde_json::to_string(&original).unwrap();
@@ -785,6 +998,9 @@ mod tests {
             .into_iter()
             .collect(),
             elapsed_ms: 1234,
+            tokens_used: 0,
+            cost_micro_usd: 0,
+            unpriced_rounds: 0,
         };
         let json = serde_json::to_string(&original).unwrap();
         let recovered: LoopReport = serde_json::from_str(&json).unwrap();
@@ -1351,6 +1567,8 @@ mod tests {
             max_same_error_streak: None,
             max_context_chars: None,
             max_tool_calls: None,
+            max_tokens: None,
+            max_cost_micro_usd: None,
         };
         let observed = LoopObservation {
             rounds_used: 1,
@@ -1611,6 +1829,191 @@ mod tests {
             2,
             "the report must carry the compactions the run performed"
         );
+    }
+
+    fn budgeted(max_tokens: Option<u64>, max_cost_micro_usd: Option<u64>) -> LoopBreaker {
+        let mut contract = LoopContract::ion_tool_loop();
+        contract.budget.max_tokens = max_tokens;
+        contract.budget.max_cost_micro_usd = max_cost_micro_usd;
+        contract.validate().expect("budgeted contract validates");
+        LoopBreaker::new(contract)
+    }
+
+    fn priced(tokens: u64, cost: u64) -> RoundUsage {
+        RoundUsage {
+            tokens,
+            cost_micro_usd: Some(cost),
+        }
+    }
+
+    fn unpriced(tokens: u64) -> RoundUsage {
+        RoundUsage {
+            tokens,
+            cost_micro_usd: None,
+        }
+    }
+
+    #[test]
+    fn test_ion_default_caps_tokens_and_leaves_money_uncapped() {
+        let ion = LoopBudget::ion_default();
+        assert_eq!(ion.max_tokens, Some(ION_DEFAULT_MAX_TOKENS));
+        assert_eq!(ion.max_cost_micro_usd, None);
+        let governed = LoopBudget::governed_builder();
+        assert_eq!(governed.max_tokens, None);
+        assert_eq!(governed.max_cost_micro_usd, None);
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_token_and_money_budgets() {
+        let mut contract = LoopContract::ion_tool_loop();
+        contract.budget.max_tokens = Some(0);
+        assert_eq!(
+            contract.validate(),
+            Err(LoopContractError::ZeroTokenBudget {
+                name: "ion_tool_loop".into()
+            })
+        );
+        let mut contract = LoopContract::ion_tool_loop();
+        contract.budget.max_cost_micro_usd = Some(0);
+        assert_eq!(
+            contract.validate(),
+            Err(LoopContractError::ZeroSpendBudget {
+                name: "ion_tool_loop".into()
+            })
+        );
+    }
+
+    #[test]
+    fn test_token_budget_trips_once_reached_and_not_before() {
+        let mut breaker = budgeted(Some(1_000), None);
+        assert_eq!(breaker.observe_usage("m", unpriced(999)), None);
+        assert_eq!(breaker.tokens_used(), 999);
+        assert_eq!(
+            breaker.observe_usage("m", unpriced(1)),
+            Some(LoopTrip::TokenBudget {
+                tokens: 1_000,
+                limit: 1_000
+            })
+        );
+    }
+
+    #[test]
+    fn test_spend_budget_trips_once_reached_and_not_before() {
+        let mut breaker = budgeted(None, Some(50_000));
+        assert_eq!(breaker.observe_usage("m", priced(10, 49_999)), None);
+        assert_eq!(
+            breaker.observe_usage("m", priced(10, 1)),
+            Some(LoopTrip::SpendBudget {
+                micro_usd: 50_000,
+                limit: 50_000
+            })
+        );
+        assert_eq!(breaker.cost_micro_usd(), 50_000);
+    }
+
+    #[test]
+    fn test_unpriced_round_trips_only_when_a_money_cap_is_set() {
+        let mut uncapped = budgeted(None, None);
+        assert_eq!(uncapped.observe_usage("local", unpriced(500)), None);
+        let report = uncapped.report(LoopTermination::Completed);
+        assert_eq!(report.unpriced_rounds, 1);
+        assert_eq!(report.tokens_used, 500);
+        assert_eq!(uncapped.admit_model("local", false), Ok(()));
+
+        let mut capped = budgeted(None, Some(1_000_000));
+        assert_eq!(
+            capped.admit_model("local", false),
+            Err(LoopTrip::UnpricedModel {
+                model: "local".into()
+            })
+        );
+        assert_eq!(capped.admit_model("claude-sonnet-4-6", true), Ok(()));
+        assert_eq!(
+            capped.observe_usage("local", unpriced(10)),
+            Some(LoopTrip::UnpricedModel {
+                model: "local".into()
+            })
+        );
+    }
+
+    #[test]
+    fn test_token_trip_wins_over_spend_trip_in_the_same_round() {
+        let mut breaker = budgeted(Some(100), Some(100));
+        assert_eq!(
+            breaker.observe_usage("m", priced(100, 100)),
+            Some(LoopTrip::TokenBudget {
+                tokens: 100,
+                limit: 100
+            })
+        );
+    }
+
+    #[test]
+    fn test_report_carries_usage_totals_and_omits_them_when_zero() {
+        let mut breaker = budgeted(None, None);
+        breaker.observe_usage("m", priced(1_200, 3_400));
+        let report = breaker.report(LoopTermination::Completed);
+        assert_eq!(report.tokens_used, 1_200);
+        assert_eq!(report.cost_micro_usd, 3_400);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"tokens_used\":1200"), "{json}");
+        assert!(json.contains("\"cost_micro_usd\":3400"), "{json}");
+        assert!(!json.contains("unpriced_rounds"), "{json}");
+        let recovered: LoopReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered, report);
+
+        // A run that saw no usage (every governed run) serializes exactly as
+        // before these fields existed, so stored digests still hold.
+        let quiet =
+            LoopBreaker::new(LoopContract::governed_builder()).report(LoopTermination::Completed);
+        let json = serde_json::to_string(&quiet).unwrap();
+        for field in ["tokens_used", "cost_micro_usd", "unpriced_rounds"] {
+            assert!(!json.contains(field), "{field} leaked into {json}");
+        }
+    }
+
+    #[test]
+    fn test_budget_json_without_token_or_money_caps_still_loads() {
+        let mut budget = LoopBudget::ion_default();
+        budget.max_tokens = None;
+        let json = serde_json::to_string(&budget).unwrap();
+        assert!(!json.contains("max_tokens"), "{json}");
+        assert!(!json.contains("max_cost_micro_usd"), "{json}");
+        let recovered: LoopBudget = serde_json::from_str(&json).unwrap();
+        assert_eq!(recovered, budget);
+    }
+
+    #[test]
+    fn test_budget_trip_messages_name_amounts_in_dollars() {
+        let spend = LoopTrip::SpendBudget {
+            micro_usd: 1_500_250,
+            limit: 1_500_000,
+        }
+        .to_string();
+        assert!(spend.contains("$1.50"), "{spend}");
+        assert!(spend.contains("$1.51"), "{spend}");
+        let tokens = LoopTrip::TokenBudget {
+            tokens: 2_000_100,
+            limit: 2_000_000,
+        }
+        .to_string();
+        assert!(tokens.contains("2000000"), "{tokens}");
+        let unpriced = LoopTrip::UnpricedModel {
+            model: "local-llama".into(),
+        }
+        .to_string();
+        assert!(unpriced.contains("local-llama"), "{unpriced}");
+    }
+
+    #[test]
+    fn test_format_micro_usd_rounds_up_and_never_shows_zero_for_spend() {
+        assert_eq!(format_micro_usd(0), "$0.0000");
+        assert_eq!(format_micro_usd(1), "$0.0001");
+        assert_eq!(format_micro_usd(9_999), "$0.0100");
+        assert_eq!(format_micro_usd(10_000), "$0.01");
+        assert_eq!(format_micro_usd(10_001), "$0.02");
+        assert_eq!(format_micro_usd(1_500_000), "$1.50");
+        assert_eq!(format_micro_usd(123_456_789), "$123.46");
     }
 
     #[test]

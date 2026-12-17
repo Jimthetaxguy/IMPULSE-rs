@@ -225,6 +225,63 @@ unrecognized stop reason carrying real text, both still complete.
 Full design, including the algorithm's exact ordering and what was deliberately not adopted:
 `docs/superpowers/specs/2026-09-01-loop-contract-design.md` (addendum of the same date).
 
+## Addendum, 2026-12-17: token and money budgets
+
+The round cap and wall clock bound how long a loop runs, not what it spends. A model that reads
+large files every round can burn far more tokens inside ten rounds than its owner expects, and
+nothing in the contract saw it. This addendum adds two optional budgets to `LoopBudget`, both
+per run (one Ion exchange, one `chat_with_tools` call):
+
+- `max_tokens`: every token the run's model rounds reported, input and output, with cached input
+  (cache writes and cache reads) counted in full. 2,000,000 for the Ion tool loop
+  (`ION_DEFAULT_MAX_TOKENS`, a runaway guard well above a normal exchange), unset for the governed
+  Builder.
+- `max_cost_micro_usd`: estimated spend in micro-dollars. Unset by default everywhere. Ion takes it
+  from `budgets.ion.max_usd` in `<impulse_dir>/config.json`.
+
+Rules:
+
+1. Usage is observed after each model round (`LoopBreaker::observe_usage`), as soon as the response
+   exists, so the report carries it whatever happens next. `LoopReport` gains `tokens_used`,
+   `cost_micro_usd`, and `unpriced_rounds`, each omitted from the wire form at zero, so every
+   governed report (which never sees Builder model usage) serializes exactly as before and
+   `GOVERNED_BUILDER_LOOP_VERSION` does not move.
+2. A budget is spent when the running total reaches its limit. If the round that spent it asked for
+   tools, the loop trips (`LoopTrip::TokenBudget` or `LoopTrip::SpendBudget`, surfaced as
+   `ToolLoopStalled`) before any of them run, with history untouched like every trip. If the round
+   was the final answer, the answer is kept: it is already paid for, and throwing it away would
+   spend the budget for nothing. A round's own size is not predicted; the last round may overshoot
+   the limit by up to one response.
+3. Spend is an estimate: reported tokens times a list price (`llm_backends::pricing`). It rounds
+   up per round, prices a cache write at 1.25x input and a cache read at 0.1x input, and matches a
+   model only by exact name or a dated snapshot of it, after stripping a cloud prefix such as
+   `us.anthropic.`. The built-in table holds Anthropic first-party prices; `budgets.prices` adds
+   or overrides any model, including a local one at zero.
+4. With a money cap set, an unpriced model is a trip, not a free pass: `admit_model` raises
+   `LoopTrip::UnpricedModel` before the provider is called, and no round is claimed. A round is
+   priced by the model the provider reports, since a fallback endpoint may have served it; the
+   requested model stands in only when the response names none. If the model that served a round
+   has no price, that round trips `UnpricedModel` too, so spend through an unpriced fallback stops
+   after one round instead of counting as free. Without a money cap, unpriced rounds only
+   increment `unpriced_rounds`.
+5. A `budgets` section that is present but invalid (unknown key, negative or non-numeric amount,
+   zero cap) fails closed: Ion refuses chat turns and names the problem, rather than running without
+   a cap its owner believes is set. A `config.json` that is not valid JSON fails closed the same way
+   when its text mentions `budgets`; a missing file, or a broken one that never mentions budgets,
+   keeps the defaults, as it does for `model_endpoints`.
+
+Not in this addendum: budgets for the governed Builder or daemon harness turns, budgets that
+accumulate across exchanges or per project, and live price lookup.
+
+Verification: the new trips round-trip through serde and display amounts in dollars; validation
+rejects zero caps; a token or money budget trips at its limit and not before; the token trip wins
+when both are spent in one round; a tool round over budget runs none of its tools while a final
+answer over budget is returned with a `Completed` report; cached tokens count; a money cap with an
+unpriced model trips with `rounds_used: 0` and the provider never called; pricing matches exact
+names and dated snapshots only, rounds up, applies the long-prompt tier, and falls back from the
+reported model to the requested one; and `config.json` budgets apply, `null` removes the token cap,
+and every invalid form is rejected and refuses the next turn.
+
 ## Related Documents
 
 - [`0011-governed-task-run-lifecycle.md`](0011-governed-task-run-lifecycle.md)

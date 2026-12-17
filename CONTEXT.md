@@ -261,6 +261,18 @@ run compacted.
 - **Source of truth:** `LoopBudget`/`LoopTrip`/`LoopReport` in `src/loop_contract.rs`,
   `enforce_context_budget` in `src/llm_backends/mod.rs`, and ADR-0017's 2026-09-12 addendum.
 
+### token and money budget — `[code]`
+Optional caps on what one loop run spends (`LoopBudget::max_tokens` and
+`LoopBudget::max_cost_micro_usd`). Tokens are every token the run's model rounds reported, cached
+input included; 2,000,000 for the Ion tool loop, unset for the governed Builder. Money is an
+estimate from reported tokens and a list price (`PriceTable`), off unless `budgets.ion.max_usd` is
+set in `config.json`; with it on, a model with no price stops the run before it is called. A round
+that spends a budget and asks for tools trips (`LoopTrip::TokenBudget`, `LoopTrip::SpendBudget`,
+`LoopTrip::UnpricedModel`) before the tools run; a final answer that spends it is kept.
+`LoopReport` records `tokens_used`, `cost_micro_usd`, and `unpriced_rounds`.
+- **Source of truth:** `src/loop_contract.rs`, `src/llm_backends/pricing.rs`,
+  `src/ion_repl/budgets.rs`, and ADR-0017's 2026-12-17 addendum.
+
 ### wire format — `[code]`
 The per-provider rendering of a chat request (`llm_backends::WireFormat`: `Anthropic` block arrays
 against OpenAI-style `tool_calls` plus `role: "tool"` messages; MiniMax speaks the OpenAI shape).

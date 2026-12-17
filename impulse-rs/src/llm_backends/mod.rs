@@ -25,11 +25,14 @@ use crate::agent::ImpulseProvider;
 use crate::error::AgentError;
 use crate::loop_contract::{
     error_signature, CallOutcome, LoopBreaker, LoopContract, LoopReport, LoopTermination, LoopTrip,
+    RoundUsage,
 };
 
 // Re-export all providers from consolidated anthropic.rs
 pub mod anthropic;
 pub use anthropic::{AnthropicProvider, MinimaxProvider, OpenAiProvider, WireFormat};
+pub mod pricing;
+pub use pricing::{ModelPrice, PriceTable};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -158,10 +161,39 @@ pub struct ChatResponse {
     pub tool_calls: Vec<ToolCall>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Input tokens billed at the full rate. With Anthropic prompt caching
+    /// these exclude the cached prefix, which the two fields below count.
     pub input_tokens: u32,
     pub output_tokens: u32,
+    /// Input tokens written to the prompt cache this round (Anthropic's
+    /// `cache_creation_input_tokens`). Zero for providers that report none.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_creation_input_tokens: u32,
+    /// Input tokens served from the prompt cache this round (Anthropic's
+    /// `cache_read_input_tokens`). Zero for providers that report none.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cache_read_input_tokens: u32,
+}
+
+impl Usage {
+    /// Every input token the round sent, cached or not.
+    pub fn total_input_tokens(&self) -> u64 {
+        u64::from(self.input_tokens)
+            + u64::from(self.cache_creation_input_tokens)
+            + u64::from(self.cache_read_input_tokens)
+    }
+
+    /// Every token the round spent: all input plus output. This is what a
+    /// run's token budget counts.
+    pub fn total_tokens(&self) -> u64 {
+        self.total_input_tokens() + u64::from(self.output_tokens)
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[async_trait]
@@ -361,6 +393,10 @@ pub struct Agent {
     /// [`Agent::with_loop_contract`]; the effective contract is validated
     /// again at the execution boundary regardless.
     loop_contract: LoopContract,
+    /// The prices a run's money budget is counted against. Defaults to
+    /// [`PriceTable::builtin`]. Without a money cap in the contract it only
+    /// feeds the report's spend estimate.
+    prices: PriceTable,
     /// Typed evidence from the most recent [`Agent::chat_with_tools`] run,
     /// whether it completed, tripped, or failed. `None` until the first run
     /// and while a run is in progress, so a stale report can never describe
@@ -393,6 +429,7 @@ impl Agent {
             max_tokens: Some(DEFAULT_MAX_TOKENS),
             step_context,
             loop_contract: LoopContract::ion_tool_loop(),
+            prices: PriceTable::builtin(),
             last_loop_report: None,
             compacted_results: CompactedResults::new(),
         }
@@ -404,14 +441,40 @@ impl Agent {
         mut self,
         contract: LoopContract,
     ) -> Result<Self, crate::loop_contract::LoopContractError> {
+        self.set_loop_contract(contract)?;
+        Ok(self)
+    }
+
+    /// In-place form of [`Agent::with_loop_contract`]: on error the agent
+    /// keeps the contract it had.
+    pub fn set_loop_contract(
+        &mut self,
+        contract: LoopContract,
+    ) -> Result<(), crate::loop_contract::LoopContractError> {
         contract.validate()?;
         self.loop_contract = contract;
-        Ok(self)
+        Ok(())
     }
 
     /// The contract every [`Agent::chat_with_tools`] run is bounded by.
     pub fn loop_contract(&self) -> &LoopContract {
         &self.loop_contract
+    }
+
+    /// Replaces the prices a run's spend is estimated against.
+    pub fn with_price_table(mut self, prices: PriceTable) -> Self {
+        self.set_price_table(prices);
+        self
+    }
+
+    /// In-place form of [`Agent::with_price_table`].
+    pub fn set_price_table(&mut self, prices: PriceTable) {
+        self.prices = prices;
+    }
+
+    /// The prices a run's spend is estimated against.
+    pub fn price_table(&self) -> &PriceTable {
+        &self.prices
     }
 
     /// Typed evidence from the most recent [`Agent::chat_with_tools`] run.
@@ -548,6 +611,7 @@ impl Agent {
             working,
             tools,
             executor,
+            &self.prices,
             &mut breaker,
             &mut compacted,
         );
@@ -835,6 +899,7 @@ async fn run_tool_loop(
     mut working: Vec<Message>,
     tools: &[ToolDefinition],
     executor: &dyn ToolExecutor,
+    prices: &PriceTable,
     breaker: &mut LoopBreaker,
     compacted: &mut CompactedResults,
 ) -> Result<(String, Vec<Message>), LoopExit> {
@@ -857,23 +922,43 @@ async fn run_tool_loop(
         ) {
             return Err(LoopExit::Tripped(trip));
         }
+        // Resolve the round's model before admitting it, so a money cap that
+        // cannot price that model trips before any uncounted spend and
+        // without claiming a round that never ran.
+        let mut ctx = step_context.clone();
+        ctx.tool_round = breaker.rounds_used();
+        let model = resolve_step_model(&ctx, &step_context.current_model, None);
+        breaker
+            .admit_model(&model, prices.price_for(&model).is_some())
+            .map_err(LoopExit::Tripped)?;
         let tool_round = breaker.begin_round().map_err(LoopExit::Tripped)?;
+        debug_assert_eq!(tool_round, ctx.tool_round);
         let mut messages = Vec::new();
         if let Some(system) = system_prompt {
             messages.push(Message::text(Role::System, system.clone()));
         }
         messages.extend(working.clone());
 
-        let mut ctx = step_context.clone();
-        ctx.tool_round = tool_round;
         let request = ChatRequest {
-            model: resolve_step_model(&ctx, &step_context.current_model, None),
+            model: model.clone(),
             messages,
             temperature,
             max_tokens,
             tools: tools.to_vec(),
         };
         let response = provider.chat(request).await.map_err(LoopExit::Failed)?;
+
+        // Count the round's tokens and estimated spend as soon as it exists,
+        // so the report carries them whatever happens next. A spent budget
+        // stops a round that asked for tools before any of them run; a final
+        // answer the model already paid for is kept.
+        let budget_trip = breaker.observe_usage(
+            &model,
+            RoundUsage {
+                tokens: response.usage.total_tokens(),
+                cost_micro_usd: prices.round_cost(&response.model, &model, &response.usage),
+            },
+        );
 
         // A provider that stopped at its token limit while emitting tool
         // calls produced a truncated batch (review round 1, P1). Executing
@@ -892,6 +977,9 @@ async fn run_tool_loop(
         rename_repeated_call_ids(&mut response.tool_calls, &working);
 
         if response.stop_reason == StopReason::ToolUse && !response.tool_calls.is_empty() {
+            if let Some(trip) = budget_trip {
+                return Err(LoopExit::Tripped(trip));
+            }
             working.push(Message::assistant_tool_use(
                 response.content.clone(),
                 response.tool_calls.clone(),
@@ -1046,6 +1134,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1089,6 +1178,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::ToolUse,
                     tool_calls: vec![ToolCall {
@@ -1104,6 +1194,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::EndTurn,
                     tool_calls: Vec::new(),
@@ -1136,6 +1227,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![ToolCall {
@@ -1232,6 +1324,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::ToolUse,
                     tool_calls: vec![ToolCall {
@@ -1247,6 +1340,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1328,6 +1422,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Default::default()
             },
             stop_reason: StopReason::EndTurn,
             tool_calls: Vec::new(),
@@ -1521,6 +1616,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1636,6 +1732,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![ToolCall {
@@ -1737,6 +1834,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: (0..8)
@@ -1781,6 +1879,241 @@ mod tests {
         assert_eq!(report.rounds_used, 7);
         assert_eq!(report.tool_calls, 50);
         assert_eq!(report.tool_calls_interrupted, 0);
+    }
+
+    /// Asks for one distinct tool call every round, reporting `usage` for
+    /// each, and counts how often it was called.
+    struct MeteredToolProvider {
+        usage: Usage,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+        /// The model the response names; `None` echoes the request's.
+        served_model: Option<String>,
+    }
+
+    impl MeteredToolProvider {
+        fn new(usage: Usage) -> Self {
+            Self {
+                usage,
+                calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+                served_model: None,
+            }
+        }
+
+        /// Answers as `model`, the way a fallback endpoint would.
+        fn serving(mut self, model: &str) -> Self {
+            self.served_model = Some(model.to_string());
+            self
+        }
+
+        /// A handle on the call count that outlives the provider's move
+        /// into an agent.
+        fn calls(&self) -> std::sync::Arc<std::sync::Mutex<usize>> {
+            std::sync::Arc::clone(&self.calls)
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for MeteredToolProvider {
+        fn name(&self) -> &str {
+            "metered-fake"
+        }
+        fn default_model(&self) -> &str {
+            "metered-fake-model"
+        }
+        async fn chat(&self, request: ChatRequest) -> AgentResult<ChatResponse> {
+            let mut calls = self.calls.lock().expect("lock is never poisoned in tests");
+            *calls += 1;
+            Ok(ChatResponse {
+                content: String::new(),
+                model: self.served_model.clone().unwrap_or(request.model),
+                usage: self.usage.clone(),
+                stop_reason: StopReason::ToolUse,
+                tool_calls: vec![ToolCall {
+                    id: format!("call-{}", *calls),
+                    name: "echo_tool".to_string(),
+                    input: serde_json::json!({ "n": *calls }),
+                }],
+            })
+        }
+        fn supported_models(&self) -> Vec<&str> {
+            vec!["metered-fake-model"]
+        }
+    }
+
+    fn budget_contract(max_tokens: Option<u64>, max_cost_micro_usd: Option<u64>) -> LoopContract {
+        let mut contract = LoopContract::ion_tool_loop();
+        contract.budget.max_tokens = max_tokens;
+        contract.budget.max_cost_micro_usd = max_cost_micro_usd;
+        contract
+    }
+
+    fn input_usage(input_tokens: u32) -> Usage {
+        Usage {
+            input_tokens,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_token_budget_stops_a_tool_round_before_its_tools_run() {
+        let mut agent = test_agent(MeteredToolProvider::new(input_usage(600)))
+            .with_loop_contract(budget_contract(Some(1_000), None))
+            .expect("valid contract");
+        let executor = EchoExecutor::new();
+
+        let result = agent.chat_with_tools("go", &[], &executor).await;
+
+        match result {
+            Err(AgentError::ToolLoopStalled {
+                trip: LoopTrip::TokenBudget { tokens, limit },
+            }) => {
+                assert_eq!(tokens, 1_200);
+                assert_eq!(limit, 1_000);
+            }
+            other => panic!("expected a token budget trip, got: {other:?}"),
+        }
+        // Round one's call ran; round two's was asked for and never ran.
+        assert_eq!(executor.invocations.lock().unwrap().len(), 1);
+        assert!(agent.history.is_empty(), "history untouched on a trip");
+        let report = agent.last_loop_report().expect("the trip leaves a report");
+        assert_eq!(report.rounds_used, 2);
+        assert_eq!(report.tool_calls, 1);
+        assert_eq!(report.tokens_used, 1_200);
+    }
+
+    #[tokio::test]
+    async fn test_final_answer_over_the_token_budget_is_kept() {
+        let mut agent = test_agent(FixedReplyProvider { content: "done" })
+            .with_loop_contract(budget_contract(Some(1), None))
+            .expect("valid contract");
+
+        let reply = agent
+            .chat_with_tools("go", &[], &EchoExecutor::new())
+            .await
+            .expect("a paid-for final answer is not thrown away");
+
+        assert_eq!(reply, "done");
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.termination, LoopTermination::Completed);
+        assert_eq!(report.tokens_used, 2);
+    }
+
+    #[tokio::test]
+    async fn test_cached_input_counts_toward_the_token_budget() {
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_creation_input_tokens: 300,
+            cache_read_input_tokens: 700,
+        };
+        let mut agent = test_agent(MeteredToolProvider::new(usage))
+            .with_loop_contract(budget_contract(Some(1_020), None))
+            .expect("valid contract");
+        let executor = EchoExecutor::new();
+
+        let result = agent.chat_with_tools("go", &[], &executor).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(AgentError::ToolLoopStalled {
+                    trip: LoopTrip::TokenBudget { tokens: 1_020, .. }
+                })
+            ),
+            "got: {result:?}"
+        );
+        assert!(executor.invocations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_money_budget_stops_before_calling_an_unpriced_model() {
+        let provider = MeteredToolProvider::new(input_usage(1));
+        let calls = provider.calls();
+        let mut agent = test_agent(provider)
+            .with_loop_contract(budget_contract(None, Some(1_000_000)))
+            .expect("valid contract")
+            .with_price_table(PriceTable::empty());
+
+        let result = agent.chat_with_tools("go", &[], &EchoExecutor::new()).await;
+
+        match result {
+            Err(AgentError::ToolLoopStalled {
+                trip: LoopTrip::UnpricedModel { model },
+            }) => assert_eq!(model, "test-model"),
+            other => panic!("expected an unpriced-model trip, got: {other:?}"),
+        }
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.rounds_used, 0, "no round was spent");
+        assert_eq!(report.tokens_used, 0);
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            0,
+            "the provider was never called"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_money_budget_stops_after_an_unpriced_fallback_serves_a_round() {
+        // The requested model is priced, but a fallback with no price answers.
+        let prices = PriceTable::empty().with_price("test-model", ModelPrice::flat(0, 0));
+        let mut agent = test_agent(MeteredToolProvider::new(input_usage(10)).serving("cloud-x"))
+            .with_loop_contract(budget_contract(None, Some(1_000_000)))
+            .expect("valid contract")
+            .with_price_table(prices);
+        let executor = EchoExecutor::new();
+
+        let result = agent.chat_with_tools("go", &[], &executor).await;
+
+        match result {
+            Err(AgentError::ToolLoopStalled {
+                trip: LoopTrip::UnpricedModel { .. },
+            }) => {}
+            other => panic!("expected an unpriced-model trip, got: {other:?}"),
+        }
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.rounds_used, 1, "one round ran before the trip");
+        assert_eq!(report.unpriced_rounds, 1);
+        assert_eq!(report.cost_micro_usd, 0);
+    }
+
+    #[tokio::test]
+    async fn test_money_budget_stops_once_the_estimate_reaches_the_cap() {
+        // $1 per million tokens; 300k input tokens a round is $0.30.
+        let prices = PriceTable::empty().with_price("test-model", ModelPrice::flat(1_000_000, 0));
+        let mut agent = test_agent(MeteredToolProvider::new(input_usage(300_000)))
+            .with_loop_contract(budget_contract(None, Some(500_000)))
+            .expect("valid contract")
+            .with_price_table(prices);
+        let executor = EchoExecutor::new();
+
+        let result = agent.chat_with_tools("go", &[], &executor).await;
+
+        match result {
+            Err(AgentError::ToolLoopStalled {
+                trip: LoopTrip::SpendBudget { micro_usd, limit },
+            }) => {
+                assert_eq!(micro_usd, 600_000);
+                assert_eq!(limit, 500_000);
+            }
+            other => panic!("expected a money budget trip, got: {other:?}"),
+        }
+        assert_eq!(executor.invocations.lock().unwrap().len(), 1);
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.cost_micro_usd, 600_000);
+        assert_eq!(report.unpriced_rounds, 0);
+    }
+
+    #[tokio::test]
+    async fn test_default_contract_reports_usage_without_a_money_cap() {
+        let mut agent = test_agent(FixedReplyProvider { content: "hi" });
+        agent
+            .chat_with_tools("go", &[], &EchoExecutor::new())
+            .await
+            .expect("completes");
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.tokens_used, 2);
+        assert_eq!(report.cost_micro_usd, 0);
+        assert_eq!(report.unpriced_rounds, 1, "test-model has no price");
     }
 
     #[tokio::test]
@@ -1897,6 +2230,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls,
@@ -2092,6 +2426,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![
@@ -2715,6 +3050,8 @@ mod tests {
                 max_same_error_streak: None,
                 max_context_chars: Some(1),
                 max_tool_calls: None,
+                max_tokens: None,
+                max_cost_micro_usd: None,
             },
         };
         let mut agent = test_agent(OneShotToolProvider::new())
@@ -2804,6 +3141,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::ToolUse,
                     tool_calls: vec![ToolCall {
@@ -2819,6 +3157,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::EndTurn,
                     tool_calls: Vec::new(),
@@ -2853,6 +3192,8 @@ mod tests {
                 max_same_error_streak: None,
                 max_context_chars: Some(chars),
                 max_tool_calls: None,
+                max_tokens: None,
+                max_cost_micro_usd: None,
             },
         }
     }
@@ -2923,6 +3264,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![ToolCall {
@@ -3050,6 +3392,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::MaxTokens,
                 tool_calls: vec![ToolCall {
@@ -3122,6 +3465,7 @@ mod tests {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::MaxTokens,
                     tool_calls: Vec::new(),
@@ -3218,6 +3562,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::Other,
                 tool_calls: Vec::new(),
@@ -3395,6 +3740,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason,
                 tool_calls,

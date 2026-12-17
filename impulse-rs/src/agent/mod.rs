@@ -1319,6 +1319,7 @@ mod tests {
                 usage: crate::llm_backends::Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: crate::llm_backends::StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1360,6 +1361,7 @@ mod tests {
                 usage: crate::llm_backends::Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: crate::llm_backends::StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1459,6 +1461,7 @@ mod tests {
                 usage: crate::llm_backends::Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: crate::llm_backends::StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -2291,6 +2294,7 @@ mod tests {
                 usage: crate::llm_backends::Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: crate::llm_backends::StopReason::EndTurn,
                 tool_calls: Vec::new(),

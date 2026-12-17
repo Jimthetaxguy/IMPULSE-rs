@@ -2510,6 +2510,7 @@ mod agent_cache_lifecycle_tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -2832,6 +2833,7 @@ mod governed_producer_handler_tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),

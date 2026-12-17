@@ -546,6 +546,21 @@ struct AnthropicContent {
 struct AnthropicUsage {
     input_tokens: u32,
     output_tokens: u32,
+    /// Present when prompt caching wrote or read the prefix; absent (and
+    /// zero) otherwise. Counted so a run's token and money budgets see the
+    /// cached prefix too, which `input_tokens` leaves out.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    cache_creation_input_tokens: u32,
+    #[serde(default, deserialize_with = "null_as_zero")]
+    cache_read_input_tokens: u32,
+}
+
+/// Reads an optional token count, treating an explicit `null` as zero.
+fn null_as_zero<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(0))
 }
 
 /// The wire shape one provider expects a chat request to take.
@@ -980,6 +995,8 @@ fn anthropic_chat_response(resp: AnthropicResponse, provider: &str) -> AgentResu
         usage: Usage {
             input_tokens: resp.usage.input_tokens,
             output_tokens: resp.usage.output_tokens,
+            cache_creation_input_tokens: resp.usage.cache_creation_input_tokens,
+            cache_read_input_tokens: resp.usage.cache_read_input_tokens,
         },
         stop_reason,
         tool_calls,
@@ -1304,6 +1321,7 @@ fn openai_style_chat_response(
         usage: Usage {
             input_tokens: resp.usage.prompt_tokens,
             output_tokens: resp.usage.completion_tokens,
+            ..Default::default()
         },
         stop_reason,
         tool_calls,
@@ -2639,6 +2657,38 @@ mod http_tests {
         .unwrap();
         let parsed = anthropic_chat_response(resp, "anthropic").unwrap();
         assert_eq!(parsed.stop_reason, StopReason::MaxTokens);
+    }
+
+    #[test]
+    fn test_anthropic_usage_carries_cached_input_tokens() {
+        let resp: AnthropicResponse = serde_json::from_value(serde_json::json!({
+            "id": "msg_1", "model": "m", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "hi"}],
+            "usage": {"input_tokens": 12, "output_tokens": 5,
+                      "cache_creation_input_tokens": 300, "cache_read_input_tokens": 4000}
+        }))
+        .unwrap();
+        let parsed = anthropic_chat_response(resp, "anthropic").unwrap();
+        assert_eq!(parsed.usage.cache_creation_input_tokens, 300);
+        assert_eq!(parsed.usage.cache_read_input_tokens, 4_000);
+        assert_eq!(parsed.usage.total_tokens(), 4_317);
+
+        // Absent or null cache counts read as zero.
+        for usage in [
+            serde_json::json!({"input_tokens": 1, "output_tokens": 1}),
+            serde_json::json!({"input_tokens": 1, "output_tokens": 1,
+                               "cache_creation_input_tokens": null,
+                               "cache_read_input_tokens": null}),
+        ] {
+            let resp: AnthropicResponse = serde_json::from_value(serde_json::json!({
+                "id": "msg_1", "model": "m", "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "hi"}],
+                "usage": usage
+            }))
+            .unwrap();
+            let parsed = anthropic_chat_response(resp, "anthropic").unwrap();
+            assert_eq!(parsed.usage.total_tokens(), 2);
+        }
     }
 
     /// Review finding: a client that failed to build was replaced with
