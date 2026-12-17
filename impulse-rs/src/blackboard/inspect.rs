@@ -261,6 +261,43 @@ mod tests {
     }
 
     #[test]
+    fn test_reads_see_committed_rows_while_a_writer_holds_a_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "done", "x", "text/plain", None);
+
+        // A second process mid-write: its row is not committed yet.
+        let writer = rusqlite::Connection::open(crate::blackboard::db_path(dir.path())).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .execute(
+                "INSERT INTO blackboard (task_id, payload, content_type, created_at, ttl_seconds, metadata)
+                 VALUES ('pending', x'00', 'text/plain', ?1, NULL, '{}')",
+                [NOW - 1],
+            )
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let page = list(dir.path(), "demo", &list_request(None, None, None), NOW).unwrap();
+        let keys: Vec<_> = page.entries.iter().map(|e| e.task_id.as_str()).collect();
+        assert_eq!(keys, ["done"]);
+        assert!(read(dir.path(), "demo", &read_request("pending"), NOW)
+            .unwrap()
+            .entry
+            .is_none());
+        // WAL readers do not wait on the writer's lock (the busy timeout is 5s).
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "reads waited on the writer: {:?}",
+            started.elapsed()
+        );
+
+        writer.execute_batch("COMMIT").unwrap();
+        let page = list(dir.path(), "demo", &list_request(None, None, None), NOW).unwrap();
+        let keys: Vec<_> = page.entries.iter().map(|e| e.task_id.as_str()).collect();
+        assert_eq!(keys, ["done", "pending"]);
+    }
+
+    #[test]
     fn test_list_combines_prefix_and_cursor() {
         let dir = tempfile::tempdir().unwrap();
         for key in ["spill:a", "spill:b", "spill:c", "spillz", "other"] {
