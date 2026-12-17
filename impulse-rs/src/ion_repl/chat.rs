@@ -3700,11 +3700,8 @@ mod tests {
             r#"{"budgets": {"ion": {"max_usd": "lots"}}}"#,
         )
         .expect("write config");
-        let reason = crate::ion_repl::budgets::load(dir.path())
-            .expect_err("a string money cap must be rejected");
-        let mut chat =
-            ChatState::with_provider(Box::new(EchoProvider { prefix: "x" }), "m".to_string())
-                .with_budget_error(reason);
+        let mut chat = with_provider_env(None, || ChatState::from_config_or_env(dir.path()));
+        assert!(chat.budget_error.is_some(), "the broken section is held");
         let err = chat
             .turn("hi", &ReplToolRegistry::new(), &ReplContext::default())
             .await

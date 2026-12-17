@@ -202,16 +202,23 @@ impl PriceTable {
         self.entries.get(base).copied()
     }
 
-    /// One round's estimated cost, or `None` when neither the model the
-    /// provider reports nor the one that was requested has a price.
+    /// One round's estimated cost, priced by the model the provider reports.
+    /// The requested model's price stands in only when the provider names
+    /// no model. A reported model with no price is `None`, even when the
+    /// requested one has a price: a fallback endpoint may have served the
+    /// round, and pricing it as the request would undercount real spend.
     pub fn round_cost(
         &self,
         reported_model: &str,
         requested_model: &str,
         usage: &Usage,
     ) -> Option<u64> {
-        self.price_for(reported_model)
-            .or_else(|| self.price_for(requested_model))
+        let model = if reported_model.trim().is_empty() {
+            requested_model
+        } else {
+            reported_model
+        };
+        self.price_for(model)
             .map(|price| price.cost_micro_usd(usage))
     }
 }
@@ -303,11 +310,22 @@ mod tests {
     }
 
     #[test]
-    fn test_round_cost_falls_back_to_the_requested_model() {
+    fn test_round_cost_prices_the_model_that_served_the_round() {
         let table = PriceTable::builtin();
         let round = usage(1_000_000, 0);
+        // A fallback endpoint served the round: its price counts, not the request's.
         assert_eq!(
-            table.round_cost("some-alias", "claude-sonnet-4-6", &round),
+            table.round_cost("claude-haiku-4-5", "claude-sonnet-4-6", &round),
+            Some(1_000_000)
+        );
+        // A served model with no price is unpriced, whatever was requested.
+        assert_eq!(
+            table.round_cost("some-cloud-model", "claude-sonnet-4-6", &round),
+            None
+        );
+        // Only a response that names no model falls back to the request.
+        assert_eq!(
+            table.round_cost("", "claude-sonnet-4-6", &round),
             Some(3_000_000)
         );
         assert_eq!(table.round_cost("a", "b", &round), None);

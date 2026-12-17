@@ -62,8 +62,17 @@ pub fn load(impulse_dir: &Path) -> Result<IonBudgetConfig, String> {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Ok(IonBudgetConfig::default());
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Ok(IonBudgetConfig::default());
+    let value = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(value) => value,
+        // A file that is not JSON can't be trusted to hold no cap: if it
+        // mentions budgets at all, refuse rather than run uncapped.
+        Err(err) if raw.contains("\"budgets\"") => {
+            return Err(format!(
+                "cannot use budgets in {}: the file is not valid JSON ({err})",
+                path.display()
+            ));
+        }
+        Err(_) => return Ok(IonBudgetConfig::default()),
     };
     match value.get("budgets") {
         None => Ok(IonBudgetConfig::default()),
@@ -238,5 +247,18 @@ mod tests {
         let err = load(dir.path()).expect_err("negative money cap");
         assert!(err.contains("config.json"), "{err}");
         assert!(err.contains("max_usd"), "{err}");
+    }
+
+    #[test]
+    fn test_broken_json_that_mentions_budgets_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A trailing comma anywhere in the file must not drop the money cap.
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"budgets": {"ion": {"max_usd": 2}}, "model_endpoints": {},}"#,
+        )
+        .expect("write");
+        let err = load(dir.path()).expect_err("unparseable file with budgets");
+        assert!(err.contains("not valid JSON"), "{err}");
     }
 }

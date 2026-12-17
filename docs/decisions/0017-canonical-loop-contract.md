@@ -258,14 +258,17 @@ Rules:
    `us.anthropic.`. The built-in table holds Anthropic first-party prices; `budgets.prices` adds
    or overrides any model, including a local one at zero.
 4. With a money cap set, an unpriced model is a trip, not a free pass: `admit_model` raises
-   `LoopTrip::UnpricedModel` before the provider is called, so no uncounted spend happens and no
-   round is claimed. A round is priced by the model the provider reports, falling back to the one
-   requested, so an admitted round is always counted. Without a money cap, unpriced rounds only
+   `LoopTrip::UnpricedModel` before the provider is called, and no round is claimed. A round is
+   priced by the model the provider reports, since a fallback endpoint may have served it; the
+   requested model stands in only when the response names none. If the model that served a round
+   has no price, that round trips `UnpricedModel` too, so spend through an unpriced fallback stops
+   after one round instead of counting as free. Without a money cap, unpriced rounds only
    increment `unpriced_rounds`.
 5. A `budgets` section that is present but invalid (unknown key, negative or non-numeric amount,
    zero cap) fails closed: Ion refuses chat turns and names the problem, rather than running without
-   a cap its owner believes is set. A missing or unreadable `config.json` keeps the defaults, as it
-   does for `model_endpoints`.
+   a cap its owner believes is set. A `config.json` that is not valid JSON fails closed the same way
+   when its text mentions `budgets`; a missing file, or a broken one that never mentions budgets,
+   keeps the defaults, as it does for `model_endpoints`.
 
 Not in this addendum: budgets for the governed Builder or daemon harness turns, budgets that
 accumulate across exchanges or per project, and live price lookup.

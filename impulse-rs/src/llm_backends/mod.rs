@@ -1885,15 +1885,30 @@ mod tests {
     /// each, and counts how often it was called.
     struct MeteredToolProvider {
         usage: Usage,
-        calls: std::sync::Mutex<usize>,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+        /// The model the response names; `None` echoes the request's.
+        served_model: Option<String>,
     }
 
     impl MeteredToolProvider {
         fn new(usage: Usage) -> Self {
             Self {
                 usage,
-                calls: std::sync::Mutex::new(0),
+                calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+                served_model: None,
             }
+        }
+
+        /// Answers as `model`, the way a fallback endpoint would.
+        fn serving(mut self, model: &str) -> Self {
+            self.served_model = Some(model.to_string());
+            self
+        }
+
+        /// A handle on the call count that outlives the provider's move
+        /// into an agent.
+        fn calls(&self) -> std::sync::Arc<std::sync::Mutex<usize>> {
+            std::sync::Arc::clone(&self.calls)
         }
     }
 
@@ -1910,7 +1925,7 @@ mod tests {
             *calls += 1;
             Ok(ChatResponse {
                 content: String::new(),
-                model: request.model,
+                model: self.served_model.clone().unwrap_or(request.model),
                 usage: self.usage.clone(),
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![ToolCall {
@@ -2013,6 +2028,7 @@ mod tests {
     #[tokio::test]
     async fn test_money_budget_stops_before_calling_an_unpriced_model() {
         let provider = MeteredToolProvider::new(input_usage(1));
+        let calls = provider.calls();
         let mut agent = test_agent(provider)
             .with_loop_contract(budget_contract(None, Some(1_000_000)))
             .expect("valid contract")
@@ -2029,6 +2045,35 @@ mod tests {
         let report = agent.last_loop_report().expect("report");
         assert_eq!(report.rounds_used, 0, "no round was spent");
         assert_eq!(report.tokens_used, 0);
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            0,
+            "the provider was never called"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_money_budget_stops_after_an_unpriced_fallback_serves_a_round() {
+        // The requested model is priced, but a fallback with no price answers.
+        let prices = PriceTable::empty().with_price("test-model", ModelPrice::flat(0, 0));
+        let mut agent = test_agent(MeteredToolProvider::new(input_usage(10)).serving("cloud-x"))
+            .with_loop_contract(budget_contract(None, Some(1_000_000)))
+            .expect("valid contract")
+            .with_price_table(prices);
+        let executor = EchoExecutor::new();
+
+        let result = agent.chat_with_tools("go", &[], &executor).await;
+
+        match result {
+            Err(AgentError::ToolLoopStalled {
+                trip: LoopTrip::UnpricedModel { .. },
+            }) => {}
+            other => panic!("expected an unpriced-model trip, got: {other:?}"),
+        }
+        let report = agent.last_loop_report().expect("report");
+        assert_eq!(report.rounds_used, 1, "one round ran before the trip");
+        assert_eq!(report.unpriced_rounds, 1);
+        assert_eq!(report.cost_micro_usd, 0);
     }
 
     #[tokio::test]
