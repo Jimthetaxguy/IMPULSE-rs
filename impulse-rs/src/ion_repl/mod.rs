@@ -13,6 +13,7 @@
 //! trigger `ion_verify` -- or `file_write`/`bash_exec` -- conversationally
 //! instead of only via `/verify`).
 
+pub mod budgets;
 pub mod chat;
 pub mod history;
 pub mod registry;

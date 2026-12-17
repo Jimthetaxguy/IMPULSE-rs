@@ -129,7 +129,7 @@ Runtime exit is never acceptance, and an accepted run only proposes memory (ADR-
 |---|---|---|
 | **Capability sandbox** | What code and tools can reach | [built] `calculator` and `python_exec` run in the in-process Monty interpreter with no filesystem, network, process, or host-function access, 64 MiB and 5 s limits (ADR-0021). Ion's bridged tools run under sandbox roots: writes only in the repo root, reads in the repo root plus explicit `/allow` grants (`ReplContext::sandbox_tool_context`). Photon reads through a `cap-std` capability. `bash_exec` gets a scrubbed environment allowlist (`src/tooling/env_scrub.rs`) and a whole-process-group kill on timeout. |
 | **MicroVM** | What a shell command or verification can touch at the OS level | [not built] There is no Firecracker integration. Today: a staged Builder works in its own Git worktree (ADR-0019), and verification "executes host-trusted Rust code and is not an OS sandbox" (`CLAUDE.md`). Shell commands from Ion require confirmation, with guardrail-driven escalation to a typed `CONFIRM`. |
-| **Budget caps** | How long and how much | [partly built] Every Impulse-owned loop runs under a `LoopContract`: Ion defaults to 10 rounds and 180 s with repeated-call and same-error breakers (ADR-0017, `src/loop_contract.rs`). Photon is capped at 5 runs per session and half Ion's wall clock (`PHOTON_SESSION_LIMIT`). Daemon harness turns time out at 120 s. Token and money budgets are not built. |
+| **Budget caps** | How long and how much | [partly built] Every Impulse-owned loop runs under a `LoopContract`: Ion defaults to 10 rounds and 180 s with repeated-call and same-error breakers (ADR-0017, `src/loop_contract.rs`). Photon is capped at 5 runs per session and half Ion's wall clock (`PHOTON_SESSION_LIMIT`). Daemon harness turns time out at 120 s. Ion also caps tokens at 2,000,000 per exchange and, when `budgets.ion.max_usd` is set in `config.json`, estimated spend (ADR-0017 addendum, 2026-12-17). The governed Builder and daemon turns have no token or money cap yet. |
 
 ## Runtimes and models
 
@@ -206,7 +206,8 @@ Steps 5 and 7 are the open work. Until they close, the vertical slice is not com
 - The orchestrator role: `delegate_task`, `approve_gate`, and tool advertisement driven by
   `search_tools`.
 - Firecracker (or any microVM) isolation for shell commands and verification.
-- Token and money budgets.
+- Token and money budgets for the governed Builder and daemon turns, and budgets that span exchanges
+  or a whole project.
 - ADR-0022 stage 2: Ion on typed endpoints, a provider trait, capability metadata, one endpoint
   policy, local-first routing.
 - Cockpit Promote/Dismiss controls for memory candidates (ADR-0020).
@@ -236,7 +237,8 @@ Steps 5 and 7 are the open work. Until they close, the vertical slice is not com
    items).
 5. Credential grants, revocation, and cross-project prevention.
 6. The microVM boundary: which commands and verifications must run inside it.
-7. Token and money budgets, and measured control-plane overhead targets.
+7. Token and money budgets beyond one Ion exchange (per task, per project), and measured
+   control-plane overhead targets.
 8. Whether any low-risk verification profile may relax operator-required acceptance.
 9. ADR-0016 (governed harness evolution, drafted on `agent/claude-harness-evolution-20260826`,
    never merged): whether the harness may propose changes to itself from execution evidence.

@@ -85,6 +85,7 @@ impl LlmProvider for ModelProviderLlm {
             usage: llm_backends::Usage {
                 input_tokens: response.usage.input_tokens,
                 output_tokens: response.usage.output_tokens,
+                ..Default::default()
             },
             // Ion's loop runs tools only on `ToolUse`. Some OpenAI-compatible
             // servers report `stop` alongside tool calls, so the presence of

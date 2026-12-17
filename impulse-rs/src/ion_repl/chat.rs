@@ -214,6 +214,10 @@ pub struct ChatState {
     confirm: ConfirmFn,
     untrusted_seen: std::sync::atomic::AtomicBool,
     file_versions: FileVersions,
+    /// Why the `budgets` section of `config.json` could not be used. While
+    /// set, every turn is refused: running without a cap the user believes
+    /// is set would be worse than not running.
+    budget_error: Option<String>,
 }
 
 impl ChatState {
@@ -261,8 +265,11 @@ impl ChatState {
     /// `IMPULSE_PROVIDER` path. The endpoint path runs under the configured
     /// endpoint policy: local-first routing, retry, and fallback. A broken
     /// section fails closed at the first turn, never falling back silently.
+    ///
+    /// Ion's token and money budgets come from the same file's `budgets`
+    /// section (see [`super::budgets`]); a broken one also fails closed.
     pub fn from_config_or_env(impulse_dir: &std::path::Path) -> Self {
-        match endpoint_provider(impulse_dir) {
+        let state = match endpoint_provider(impulse_dir) {
             Ok(Some((provider, model))) => Self::with_provider(provider, model),
             Ok(None) => Self::from_env(),
             Err(reason) => Self::with_provider(
@@ -271,7 +278,27 @@ impl ChatState {
                 )),
                 DEFAULT_MODEL.to_string(),
             ),
+        };
+        match super::budgets::load(impulse_dir) {
+            Ok(budgets) => state.with_budgets(budgets),
+            Err(reason) => state.with_budget_error(reason),
         }
+    }
+
+    /// Runs every later turn under `budgets`' loop contract and prices. A
+    /// contract that does not validate refuses every turn instead.
+    pub fn with_budgets(mut self, budgets: super::budgets::IonBudgetConfig) -> Self {
+        if let Err(err) = self.agent.set_loop_contract(budgets.contract) {
+            return self.with_budget_error(format!("cannot use budgets: {err}"));
+        }
+        self.agent.set_price_table(budgets.prices);
+        self
+    }
+
+    /// Refuses every later turn, naming why the budgets could not be used.
+    pub fn with_budget_error(mut self, reason: String) -> Self {
+        self.budget_error = Some(reason);
+        self
     }
 
     /// Test/DI seam: build chat state with an arbitrary provider (e.g. a
@@ -293,6 +320,7 @@ impl ChatState {
             confirm: Box::new(confirm_via_stdin),
             untrusted_seen: std::sync::atomic::AtomicBool::new(false),
             file_versions: FileVersions::default(),
+            budget_error: None,
         }
     }
 
@@ -352,6 +380,9 @@ impl ChatState {
         tools: &ReplToolRegistry,
         ctx: &ReplContext,
     ) -> AgentResult<String> {
+        if let Some(reason) = &self.budget_error {
+            return Err(crate::error::AgentError::InvalidRequest(reason.clone()));
+        }
         let tool_defs = tool_definitions(tools);
         let executor = ReplToolExecutor {
             tools,
@@ -1461,6 +1492,7 @@ pub(crate) mod test_support {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
                 tool_calls: Vec::new(),
@@ -1506,6 +1538,7 @@ pub(crate) mod test_support {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::ToolUse,
                     tool_calls: vec![ToolCall {
@@ -1521,6 +1554,7 @@ pub(crate) mod test_support {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::EndTurn,
                     tool_calls: Vec::new(),
@@ -1558,6 +1592,7 @@ pub(crate) mod test_support {
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::EndTurn,
                     tool_calls: Vec::new(),
@@ -1569,6 +1604,7 @@ pub(crate) mod test_support {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
                 tool_calls: vec![ToolCall {
@@ -1658,6 +1694,7 @@ pub(crate) mod test_support {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    ..Default::default()
                 },
                 stop_reason,
                 tool_calls,
@@ -3636,6 +3673,44 @@ mod tests {
             });
             assert_eq!(name, "anthropic", "config: {config:?}");
         }
+    }
+
+    #[test]
+    fn test_from_config_or_env_applies_the_budgets_section() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"budgets": {"ion": {"max_tokens": 1234, "max_usd": 2.5},
+                "prices": {"qwen3": {"input_usd_per_mtok": 0, "output_usd_per_mtok": 0}}}}"#,
+        )
+        .expect("write config");
+        let chat = with_provider_env(None, || ChatState::from_config_or_env(dir.path()));
+        let budget = &chat.agent.loop_contract().budget;
+        assert_eq!(budget.max_tokens, Some(1_234));
+        assert_eq!(budget.max_cost_micro_usd, Some(2_500_000));
+        assert!(chat.agent.price_table().price_for("qwen3").is_some());
+        assert!(chat.budget_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_from_config_or_env_fails_closed_on_a_broken_budgets_section() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"budgets": {"ion": {"max_usd": "lots"}}}"#,
+        )
+        .expect("write config");
+        let reason = crate::ion_repl::budgets::load(dir.path())
+            .expect_err("a string money cap must be rejected");
+        let mut chat =
+            ChatState::with_provider(Box::new(EchoProvider { prefix: "x" }), "m".to_string())
+                .with_budget_error(reason);
+        let err = chat
+            .turn("hi", &ReplToolRegistry::new(), &ReplContext::default())
+            .await
+            .expect_err("no turn runs without the budget the user set");
+        assert!(err.to_string().contains("budgets"), "{err}");
+        assert!(err.to_string().contains("max_usd"), "{err}");
     }
 
     // ------------------------------------------------------------------

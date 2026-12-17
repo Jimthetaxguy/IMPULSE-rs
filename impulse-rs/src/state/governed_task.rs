@@ -2022,6 +2022,11 @@ fn governed_builder_loop_state(
         compactions: 0,
         // Likewise empty: the daemon never sees the Builder's tool calls.
         calls_by_tool: std::collections::BTreeMap::new(),
+        // Zero for the same reason, and skipped when zero: the daemon never
+        // sees the Builder's model usage.
+        tokens_used: 0,
+        cost_micro_usd: 0,
+        unpriced_rounds: 0,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     };
     let version = current_governed_loop_version();
