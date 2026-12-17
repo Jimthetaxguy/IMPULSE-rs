@@ -350,6 +350,28 @@ mod tests {
             .to_string();
         assert!(message.contains("not this project's"), "{message}");
         assert!(message.contains(&own), "{message}");
+
+        // The CLI's direct path refuses it too, for both commands.
+        for action in [
+            BlackboardCommands::List {
+                prefix: None,
+                after: None,
+                limit: None,
+                project_id: Some("someone-else".into()),
+                json: true,
+            },
+            BlackboardCommands::Read {
+                key: "k".into(),
+                offset: 0,
+                limit: None,
+                pointer: None,
+                project_id: Some("someone-else".into()),
+                json: true,
+            },
+        ] {
+            let message = handle_direct(&state, action).unwrap_err().to_string();
+            assert!(message.contains("not this project's"), "{message}");
+        }
     }
 
     #[test]

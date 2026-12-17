@@ -266,6 +266,8 @@ mod tests {
         conn.pragma_update(None, "user_version", crate::blackboard::SCHEMA_VERSION + 1)
             .unwrap();
         drop(conn);
+        let db = crate::blackboard::db_path(&impulse_dir);
+        let before = std::fs::read(&db).unwrap();
 
         let message = err_message(handle_blackboard_request(list_request(&project), &state).await);
         assert!(message.contains("newer than the supported"), "{message}");
@@ -273,11 +275,7 @@ mod tests {
             err_message(handle_blackboard_request(read_request(&project, "k"), &state).await);
         assert!(message.contains("newer than the supported"), "{message}");
 
-        // The read did not downgrade the recorded version.
-        let conn = rusqlite::Connection::open(crate::blackboard::db_path(&impulse_dir)).unwrap();
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, crate::blackboard::SCHEMA_VERSION + 1);
+        // Neither request wrote to the file: no migration, purge or version change.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 }

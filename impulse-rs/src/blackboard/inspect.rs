@@ -267,7 +267,12 @@ mod tests {
 
         // A second process mid-write: its row is not committed yet.
         let writer = rusqlite::Connection::open(crate::blackboard::db_path(dir.path())).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The store runs in WAL mode; without it an EXCLUSIVE writer would block readers.
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
         writer
             .execute(
                 "INSERT INTO blackboard (task_id, payload, content_type, created_at, ttl_seconds, metadata)
@@ -284,7 +289,7 @@ mod tests {
             .unwrap()
             .entry
             .is_none());
-        // WAL readers do not wait on the writer's lock (the busy timeout is 5s).
+        // WAL readers do not wait on an exclusive writer (the busy timeout is 5s).
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "reads waited on the writer: {:?}",
