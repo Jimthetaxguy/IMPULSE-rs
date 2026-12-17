@@ -156,7 +156,7 @@ Assist responses use `AgentAssistResult` (`recommendations`, `pane_summaries`). 
 
 `PRODUCER_RESERVATIONS.json` wraps verification, Supervisor review, and staged-worktree promotion. The side effect and its receipt persist inside one `with_reservation` closure. Interrupted attempts reconcile to `NeedsRerun`. A panic leaves the entry open. The journal does not roll back arbitrary effects. See `impulse-rs/src/daemon/governed_wiring.rs` and `impulse-rs/src/state/producer_reservation.rs`.
 
-ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, and `GENOME_PROJECTION.md`. Protocol v10 wires the operator-class `DecideMemoryCandidate` endpoint and the read-only `ListMemoryCandidates` queue (`src/daemon/memory_wiring.rs`, CLI `impulse-rs memory-review`); a promotion reindexes promoted records, which Ion's `memory_search` reads under scope `promoted`. Dioxus Memory Promote/Dismiss controls are still deferred. `GENOME.md` stays hand-curated. ADR-0020 is recorded as `review`. Those controls are separate from the live ADR-0019 staged-worktree Promote and Discard actions. Source pointers: [`docs/spec/RUST-CANONICAL-CONTRACT.md`](docs/spec/RUST-CANONICAL-CONTRACT.md).
+ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, and `GENOME_PROJECTION.md`. Protocol v10 wires the operator-class `DecideMemoryCandidate` endpoint and the read-only `ListMemoryCandidates` queue (`src/daemon/memory_wiring.rs`, CLI `impulse-rs memory-review`); a promotion reindexes promoted records, which Ion's `memory_search` reads under scope `promoted`. The Dioxus Memory view's Promote/Dismiss buttons drive the same request through the desktop host. `GENOME.md` stays hand-curated. ADR-0020 is recorded as `review`. Those controls are separate from the live ADR-0019 staged-worktree Promote and Discard actions. Source pointers: [`docs/spec/RUST-CANONICAL-CONTRACT.md`](docs/spec/RUST-CANONICAL-CONTRACT.md).
 
 **`.impulse/` files.** `impulse-rs init` gitignores runtime state and leaves durable project inputs committable (`REPO_RUNTIME_GITIGNORE_ENTRIES` in `impulse-rs/src/handlers/config.rs`). It does not add a blanket `.impulse/` rule.
 
@@ -173,7 +173,7 @@ ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, an
 | `GOVERNED_TASKS.json` | Governed task records and idempotency receipts | Yes |
 | `PRODUCER_RESERVATIONS.json` | Producer intent, receipts, interrupted-attempt recovery | Yes |
 | `DESKTOP_GOVERNED_LIFECYCLE_OUTBOX.json` | Ambiguous launch/exit mutations awaiting reconciliation | Yes |
-| `blackboard.db` | Off-context results and spilled tool output, TTL-purged (ADR-0023) | Yes |
+| `blackboard.db` | Off-context results and spilled tool output, TTL-purged (ADR-0023); readable over the daemon since protocol v11 (`impulse-rs blackboard`) | Yes |
 | `MEMORY_CANDIDATES.json` | Private accepted-run review queue | Yes |
 
 ---

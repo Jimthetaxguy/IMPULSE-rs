@@ -158,6 +158,16 @@ pub enum DaemonRequest {
     DecideMemoryCandidate {
         request: impulse_ops::memory_wiring::DecideMemoryCandidateRequest,
     },
+    /// Page the project's blackboard entries in key order, metadata only
+    /// (ADR-0023, protocol v11). Read-only; open to every connection.
+    ListBlackboardEntries {
+        request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest,
+    },
+    /// Read one window of one live blackboard entry (ADR-0023, protocol v11).
+    /// Read-only; open to every connection.
+    ReadBlackboardEntry {
+        request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest,
+    },
     /// Request AI coordination assistance via the Impulse Agent.
     /// When `insights` is provided, they are formatted into a structured
     /// cross-pane context block and prepended to the user prompt.
@@ -332,6 +342,8 @@ pub(crate) fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::DiscardGovernedStagedWorktree { .. } => "DiscardGovernedStagedWorktree",
         DaemonRequest::ListMemoryCandidates { .. } => "ListMemoryCandidates",
         DaemonRequest::DecideMemoryCandidate { .. } => "DecideMemoryCandidate",
+        DaemonRequest::ListBlackboardEntries { .. } => "ListBlackboardEntries",
+        DaemonRequest::ReadBlackboardEntry { .. } => "ReadBlackboardEntry",
         DaemonRequest::AgentAssist { .. } => "AgentAssist",
         DaemonRequest::GuardEvaluate { .. } => "GuardEvaluate",
         DaemonRequest::GuardList => "GuardList",
@@ -358,7 +370,7 @@ mod tests {
     // ── PROTOCOL_VERSION ───────────────────────────────────────────────
 
     #[test]
-    fn test_protocol_version_is_ten() {
+    fn test_protocol_version_is_eleven() {
         // v7 (ADR-0018) adds PresentOperatorCapability and the operator-class
         // requirement on RecordOperatorDecision. v8 (ADR-0019) adds the
         // staged-worktree world scope: the MaterializeStagedWorktree /
@@ -368,8 +380,9 @@ mod tests {
         // materialization inside RegisterGovernedTask, and the flattened
         // producer acknowledgements carrying `replayed` plus a reservation's
         // `pending_rerun_reason`. v10 (ADR-0020) adds ListMemoryCandidates and
-        // the operator-class DecideMemoryCandidate.
-        assert_eq!(PROTOCOL_VERSION, 10);
+        // the operator-class DecideMemoryCandidate. v11 (ADR-0023 addendum)
+        // adds the read-only ListBlackboardEntries and ReadBlackboardEntry.
+        assert_eq!(PROTOCOL_VERSION, 11);
     }
 
     #[test]
@@ -899,6 +912,12 @@ mod tests {
             impulse_ops::WorkbenchDaemonRequest::DecideMemoryCandidate { .. } => {
                 "DecideMemoryCandidate"
             }
+            impulse_ops::WorkbenchDaemonRequest::ListBlackboardEntries { .. } => {
+                "ListBlackboardEntries"
+            }
+            impulse_ops::WorkbenchDaemonRequest::ReadBlackboardEntry { .. } => {
+                "ReadBlackboardEntry"
+            }
             impulse_ops::WorkbenchDaemonRequest::GuardList => "GuardList",
             impulse_ops::WorkbenchDaemonRequest::GetConflictHistory => "GetConflictHistory",
             impulse_ops::WorkbenchDaemonRequest::ClearResolvedConflicts => "ClearResolvedConflicts",
@@ -1106,6 +1125,27 @@ mod tests {
                 },
             );
         }
+        assert_shared_request_compatible(
+            impulse_ops::WorkbenchDaemonRequest::ListBlackboardEntries {
+                request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+                    project_id: "demo".into(),
+                    prefix: Some("spill:".into()),
+                    after: Some("spill:a".into()),
+                    limit: Some(20),
+                },
+            },
+        );
+        assert_shared_request_compatible(
+            impulse_ops::WorkbenchDaemonRequest::ReadBlackboardEntry {
+                request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest {
+                    project_id: "demo".into(),
+                    task_id: "spill:abc".into(),
+                    json_pointer: Some("/items/0".into()),
+                    offset: 64,
+                    limit: Some(1024),
+                },
+            },
+        );
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::GuardList);
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::GetConflictHistory);
         assert_shared_request_compatible(
@@ -1152,7 +1192,7 @@ mod tests {
     /// Number of `DaemonRequest` variants. `request_type_name` is an exhaustive
     /// match, so adding a variant fails to compile there; bump this and add the
     /// variant to `every_daemon_request` in the same change.
-    const DAEMON_REQUEST_VARIANT_COUNT: usize = 53;
+    const DAEMON_REQUEST_VARIANT_COUNT: usize = 55;
 
     fn wire_timestamp() -> chrono::DateTime<chrono::Utc> {
         "2026-10-23T12:34:56Z".parse().unwrap()
@@ -1481,6 +1521,29 @@ mod tests {
                             },
                             expected_ledger_revision: 0,
                         },
+                    },
+                },
+            ),
+            (
+                "ListBlackboardEntries",
+                DaemonRequest::ListBlackboardEntries {
+                    request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+                        project_id: "demo".into(),
+                        prefix: None,
+                        after: None,
+                        limit: None,
+                    },
+                },
+            ),
+            (
+                "ReadBlackboardEntry",
+                DaemonRequest::ReadBlackboardEntry {
+                    request: impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest {
+                        project_id: "demo".into(),
+                        task_id: "spill:abc".into(),
+                        json_pointer: None,
+                        offset: 0,
+                        limit: None,
                     },
                 },
             ),

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use crate::stewardship;
 
 pub mod agent;
+pub mod blackboard;
 pub mod build;
 pub mod common;
 pub mod config;

@@ -102,6 +102,47 @@ pub enum VoiceCommands {
     },
 }
 
+/// Blackboard inspection subcommands (ADR-0023 addendum). Read-only; work
+/// with or without --daemon.
+#[derive(Subcommand)]
+pub enum BlackboardCommands {
+    /// List live entries in key order, metadata only.
+    List {
+        /// Only keys that start with this literal prefix, e.g. `spill:`.
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Start after this key; pass the previous page's `next_after`.
+        #[arg(long)]
+        after: Option<String>,
+        /// Entries per page (default 50, at most 200).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Project id; defaults to `IMPULSE_PROJECT_ID`, then the current directory's name.
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one window of one entry's content.
+    Read {
+        /// The entry's key (its task_id), e.g. `spill:3f2a…`.
+        key: String,
+        /// Byte offset into the payload, or into the JSON pointer's value.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Window size in bytes (default and maximum 8192).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// RFC 6901 JSON pointer into a JSON payload, e.g. `/items/0`.
+        #[arg(long)]
+        pointer: Option<String>,
+        #[arg(long)]
+        project_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Accepted-run memory review subcommands (ADR-0020).
 #[derive(Subcommand)]
 pub enum MemoryReviewCommands {
@@ -793,6 +834,11 @@ pub enum Commands {
     MemoryReview {
         #[command(subcommand)]
         action: MemoryReviewCommands,
+    },
+    /// Inspect the project's blackboard: list entries, read one (ADR-0023).
+    Blackboard {
+        #[command(subcommand)]
+        action: BlackboardCommands,
     },
     /// Reclaim a finished staged worktree (ADR-0019). Operator-class only.
     GovernedDiscard {

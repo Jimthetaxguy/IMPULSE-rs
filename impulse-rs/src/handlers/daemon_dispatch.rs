@@ -202,6 +202,9 @@ pub async fn dispatch(
         Commands::MemoryReview { action } => {
             super::memory_review::handle_daemon(client, action).await?;
         }
+        Commands::Blackboard { action } => {
+            super::blackboard::handle_daemon(client, action).await?;
+        }
         Commands::SearchHistory { .. }
         | Commands::SearchGenome { .. }
         | Commands::IndexMemory { .. }

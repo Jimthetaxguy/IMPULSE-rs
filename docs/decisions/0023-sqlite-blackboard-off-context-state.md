@@ -3,7 +3,7 @@ title: "ADR-0023: SQLite Blackboard for Off-Context Agent State"
 description: Large agent results go to a durable SQLite blackboard and the model receives a reference it can page through, separating the wire layer, the blackboard, and the execution engine
 status: review
 created: 2026-10-03
-updated: 2026-10-03
+updated: 2026-12-17
 type: decision
 category: architecture
 phase: all
@@ -194,12 +194,38 @@ step; the bytes are the tool's bytes, and the hash lets a reader confirm it.
   remains a full coding agent and still advertises every registered tool; advertising only the five
   and adding tools to a turn after `search_tools` finds them needs the tool loop to accept a tool
   list that changes between rounds, which is follow-up work with the orchestrator role.
-- **No daemon IPC.** Agents share the blackboard through the file. An agent without filesystem
-  access to the project, or the Dioxus cockpit, needs a protocol endpoint; that is a protocol
-  version bump and a separate decision.
+- **Reads only over IPC.** Since protocol v11 (see the addendum below) a client without
+  filesystem access can list and read entries through the daemon. Storing and deleting still
+  happen only through the file, from inside the project.
 - **No per-agent ownership.** Rows carry no actor. Insert-only stops overwrites; it does not stop a
   reader in the same project from reading another agent's entry. That matches the rest of
   `.impulse`, which is same-user state.
+
+## Addendum (2026-12-17): read endpoint at protocol v11
+
+The daemon serves two read-only requests, `ListBlackboardEntries` and `ReadBlackboardEntry`
+(`src/daemon/blackboard_wiring.rs`), and `impulse-rs blackboard list|read` drives them directly or
+with `--daemon`. Both paths call `blackboard::inspect`, so they cannot disagree. Choices made:
+
+- **Read-only.** No store or delete over IPC. Writes stay with the agents that own the work, under
+  the insert-only rule above; a remote write would need an actor on the row, which rule "No
+  per-agent ownership" says the blackboard does not have.
+- **Open to every connection class.** Reading what any agent in the project can already read
+  through the file grants nothing new, so the operator capability is not required.
+- **One project per daemon.** `project_id` must match the daemon's own; another id is refused with
+  the one it serves, never answered from this project's file. Multi-workspace routing remains the
+  daemon-wide follow-up it already is.
+- **Opened read-only.** `Blackboard::open_read_only` opens the file without SQLite's create flag
+  and skips the schema, version and purge steps a writer's open runs. A project with no
+  `blackboard.db`, or a file with no blackboard table, answers empty and is left as it was. Expired
+  rows stay hidden by the query (rule 3), and a writer's open or the maintenance pass still purges
+  them. SQLite may create the `-wal` and `-shm` files a reader of a WAL database needs.
+- **Limited concurrency.** A read with a JSON pointer parses the whole payload, and any connection
+  may ask, so the daemon runs at most four blackboard reads at once.
+- **Bounded.** Pages of at most 200 entries in key order with cursor paging; windows of at most
+  8192 bytes, with the same JSON-pointer projection `blackboard_fetch` uses.
+- **Not guard-scanned.** The client is not a model's context. The protocol doc tells a client that
+  forwards content to a model to frame it as untrusted.
 
 ## Alternatives Considered
 

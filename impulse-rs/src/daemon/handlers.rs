@@ -793,6 +793,27 @@ pub(crate) fn validate_request_fields(
     {
         reject_control_chars(project_id, "project_id")?;
     }
+    // ADR-0023 blackboard reads. Key and prefix get the blackboard's own
+    // charset check later; the control-char check here keeps a hostile id out
+    // of the daemon's logs and error messages first.
+    if let DaemonRequest::ListBlackboardEntries {
+        request: impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest { project_id, .. },
+    } = request
+    {
+        reject_control_chars(project_id, "project_id")?;
+    }
+    if let DaemonRequest::ReadBlackboardEntry {
+        request:
+            impulse_ops::blackboard_wiring::ReadBlackboardEntryRequest {
+                project_id,
+                task_id,
+                ..
+            },
+    } = request
+    {
+        reject_control_chars(project_id, "project_id")?;
+        reject_control_chars(task_id, "task_id")?;
+    }
     Ok(())
 }
 
@@ -909,6 +930,12 @@ pub(crate) async fn process_request(
         | DaemonRequest::DecideMemoryCandidate { .. } => {
             super::memory_wiring::handle_memory_review_request(request, &state, connection_class)
                 .await
+        }
+
+        // ADR-0023 blackboard reads: read-only and open to every connection
+        // class, like the snapshot and the memory review list.
+        DaemonRequest::ListBlackboardEntries { .. } | DaemonRequest::ReadBlackboardEntry { .. } => {
+            super::blackboard_wiring::handle_blackboard_request(request, &state).await
         }
 
         // Supervisor group. A permission change is operator-only, checked

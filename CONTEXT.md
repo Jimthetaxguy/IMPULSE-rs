@@ -114,7 +114,7 @@ requires a nonblank reason and produces no record. Both are terminal, idempotent
 refused on a candidate that no longer matches its accepted governed-task derivation.
 - **Boundary:** the state-layer method, its request types, and the protocol v10 daemon endpoint
   (`DecideMemoryCandidate`, operator-class, plus the read-only `ListMemoryCandidates`) are
-  implemented; Dioxus Memory controls remain deferred. The input carries no authentication field;
+  implemented, and the Dioxus Memory view's Promote/Dismiss buttons call it. The input carries no authentication field;
   the endpoint stamps provenance from the connection class, as the operator-decision endpoint does
   (ADR-0018).
 - **Source:** `impulse-ops/src/memory_wiring.rs`, `src/state/memory_candidate.rs`, ADR-0020.
@@ -217,6 +217,9 @@ Unix socket.
   `replayed` and an optional `pending_rerun_reason` — so a pre-v9 client reading a bare
   `GovernedTaskRun` is unaffected; the discard acknowledgement adds `discarded_root` and, when the
   discard drops the only ref to an accepted-but-blocked commit, `unreferenced_accepted_commit`.
+- **Blackboard wire:** protocol v11 adds read-only `ListBlackboardEntries` and
+  `ReadBlackboardEntry` (ADR-0023 addendum), open to every connection class, refused for any
+  `project_id` but the daemon's own, and never creating `blackboard.db` to answer.
 
 ### managed agent turn — `[code]`
 One exclusive, bounded use of the cached `ImpulseAgent`. Concurrent turns fail fast with typed

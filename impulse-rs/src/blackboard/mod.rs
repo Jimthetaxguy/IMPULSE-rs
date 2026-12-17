@@ -22,12 +22,13 @@
 //!
 //! Paging and projection over a stored payload live in [`projection`].
 
+pub mod inspect;
 pub mod projection;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -245,6 +246,18 @@ impl Entry {
     }
 }
 
+/// A live row without its payload, as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySummary {
+    pub task_id: String,
+    pub content_type: String,
+    /// Payload size in bytes.
+    pub bytes: u64,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub metadata: serde_json::Value,
+}
+
 /// What a writer gets back, and what goes into context in place of a payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryRef {
@@ -309,6 +322,58 @@ impl Blackboard {
             return Ok(None);
         }
         Self::open_at(&path).map(Some)
+    }
+
+    /// Opens the blackboard in `impulse_dir` for reading only, if a database
+    /// with the blackboard table already exists there.
+    ///
+    /// Unlike [`Blackboard::open_existing`], this never creates the file,
+    /// writes the schema, changes `user_version` or journal mode, or purges
+    /// expired rows: list and read queries filter expired rows themselves.
+    /// SQLite may still create the `-wal`/`-shm` sidecar files a WAL-mode
+    /// database needs for a reader. Returns `None` when there is no database
+    /// file or it holds no blackboard table.
+    pub fn open_read_only(impulse_dir: &Path) -> Result<Option<Self>, BlackboardError> {
+        let path = db_path(impulse_dir);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = match Connection::open_with_flags(&path, flags) {
+            Ok(conn) => conn,
+            // Removed between the check and the open: without the CREATE flag
+            // the open fails instead of making a new file.
+            Err(_) if !path.exists() => return Ok(None),
+            Err(source) => {
+                return Err(BlackboardError::Sqlite {
+                    action: "opening the database read-only",
+                    source,
+                })
+            }
+        };
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(sqlite("setting the busy timeout"))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(sqlite("reading the schema version"))?;
+        if version > SCHEMA_VERSION {
+            return Err(BlackboardError::NewerSchema {
+                path,
+                found: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blackboard')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite("checking for the blackboard table"))?;
+        if !has_table {
+            return Ok(None);
+        }
+        Ok(Some(Self { conn, path }))
     }
 
     /// Opens a blackboard at an explicit file path.
@@ -452,12 +517,7 @@ impl Blackboard {
         let Some((task_id, payload, content_type, created_at, ttl, metadata)) = row else {
             return Ok(None);
         };
-        // A row written by another tool with unparsable metadata still reads;
-        // its metadata is reported as the raw string rather than dropped.
-        let metadata = match serde_json::from_str(&metadata) {
-            Ok(parsed) => parsed,
-            Err(_) => serde_json::Value::String(metadata),
-        };
+        let metadata = parse_metadata(metadata);
         Ok(Some(Entry {
             task_id,
             payload,
@@ -494,6 +554,65 @@ impl Blackboard {
         self.conn
             .execute(&sql, params![now])
             .map_err(sqlite("purging expired entries"))
+    }
+
+    /// Live rows in key order, without payloads: keys after `after` (when
+    /// given) that start with `prefix` (when given), at most `limit` of them.
+    /// Neither filter is interpreted as a pattern, so `_` and `%` in a key
+    /// match only themselves.
+    pub fn list_at(
+        &self,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<EntrySummary>, BlackboardError> {
+        // The prefix is a literal range on the primary key, not LIKE, so `_`
+        // and `.` match only themselves. Every key character sorts below
+        // DEL (0x7F), so `[prefix, prefix || DEL)` holds exactly the keys
+        // that start with the prefix, and SQLite can walk the key index.
+        let sql = format!(
+            "SELECT task_id, content_type, length(payload), created_at, ttl_seconds, metadata
+             FROM blackboard
+             WHERE NOT {}
+               AND (?2 IS NULL OR (task_id >= ?2 AND task_id < ?2 || char(127)))
+               AND (?3 IS NULL OR task_id > ?3)
+             ORDER BY task_id
+             LIMIT ?4",
+            EXPIRED_AT.replace('?', "?1")
+        );
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self
+            .conn
+            .prepare(&sql)
+            .map_err(sqlite("preparing the entry list"))?;
+        let rows = statement
+            .query_map(params![now, prefix, after, limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(sqlite("listing entries"))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (task_id, content_type, bytes, created_at, ttl, metadata) =
+                row.map_err(sqlite("reading a listed entry"))?;
+            let ttl_seconds = ttl.and_then(|ttl| u64::try_from(ttl).ok());
+            entries.push(EntrySummary {
+                task_id,
+                content_type,
+                bytes: u64::try_from(bytes).unwrap_or(0),
+                created_at,
+                expires_at: ttl_seconds.map(|ttl| created_at.saturating_add(ttl as i64)),
+                metadata: parse_metadata(metadata),
+            });
+        }
+        Ok(entries)
     }
 
     /// Number of live rows.
@@ -535,6 +654,15 @@ pub fn maintain(impulse_dir: &Path) -> Result<Option<PurgeReport>, BlackboardErr
         purged,
         live: board.live_count()?,
     }))
+}
+
+/// A row written by another tool with unparsable metadata still reads; its
+/// metadata is reported as the raw string rather than dropped.
+fn parse_metadata(raw: String) -> serde_json::Value {
+    match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(_) => serde_json::Value::String(raw),
+    }
 }
 
 /// Current Unix time in whole seconds.

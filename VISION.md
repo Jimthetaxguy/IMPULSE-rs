@@ -85,7 +85,9 @@ every turn.
 
 - **Blackboard [built, ADR-0023].** `.impulse/blackboard.db` (SQLite through `rusqlite`) holds
   off-context results keyed by `task_id`, with TTL purge on open, at daemon start, and on an
-  interval. Live keys are insert-only (`src/blackboard/mod.rs`).
+  interval. Live keys are insert-only (`src/blackboard/mod.rs`). Since protocol v11 the daemon
+  serves read-only `ListBlackboardEntries` and `ReadBlackboardEntry`, and `impulse-rs blackboard
+  list|read` drives them, so a client without the file can page and read entries.
 - **Spill [built].** Any Ion tool result over 4 KiB (configurable, 1 KiB to 1 MiB) is stored and
   replaced by a reference with a preview and a hash; the guard scan still sees the full output
   (`ion_repl::chat::ReplToolExecutor::finish_result`). A governed claim summary over the 4 KiB
@@ -158,7 +160,7 @@ Memory is a governed service, not a transcript. `GENOME.md` is hand-curated; `HI
 append-only session log; FTS5 and semantic retrieval index both (`src/retrieval/`). Accepted runs
 stage review-only candidates (ADR-0013); promotion writes `MEMORY.jsonl` and a separate
 `GENOME_PROJECTION.md` (ADR-0020) [built: state, the v10 daemon decision endpoint, the
-`memory-review` CLI, and Ion `memory_search` over promoted records; cockpit controls not built]. The blackboard is working state, not memory: it
+`memory-review` CLI, cockpit Promote/Dismiss, and Ion `memory_search` over promoted records]. The blackboard is working state, not memory: it
 expires.
 
 ## Surfaces
@@ -210,8 +212,7 @@ Steps 5 and 7 are the open work. Until they close, the vertical slice is not com
   or a whole project.
 - ADR-0022 stage 2: Ion on typed endpoints, a provider trait, capability metadata, one endpoint
   policy, local-first routing.
-- Cockpit Promote/Dismiss controls for memory candidates (ADR-0020).
-- A daemon IPC endpoint for the blackboard, so external harnesses and the cockpit can use it.
+- A cockpit view of the blackboard, on top of the v11 read endpoint.
 - A launched Supervisor runtime proven end to end through the governed path.
 - General role contracts and capability negotiation across runtimes.
 - Cross-platform proof beyond macOS for the cockpit.
