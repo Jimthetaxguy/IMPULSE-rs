@@ -90,7 +90,11 @@ impl McpServer {
         let addr = format!("127.0.0.1:{}", port);
         let listener = TcpListener::bind(&addr).await?;
         println!("MCP compatibility server listening on {}", addr);
+        self.serve_listener(listener).await
+    }
 
+    /// Accept connections on a bound listener and serve each one.
+    async fn serve_listener(&self, listener: TcpListener) -> Result<()> {
         loop {
             // A failed accept (EMFILE, a connection reset before accept)
             // used to end the server; it now waits briefly and goes on, as
@@ -184,7 +188,9 @@ impl McpServer {
 
     /// Answer one JSON-RPC request.
     async fn dispatch(&self, request: RpcRequest) -> Result<serde_json::Value, RpcError> {
-        let modern = matches!(request.era, Era::Modern(_));
+        // `initialize` belongs to the handshake era, so its result is never
+        // given 2026-07-28 fields, whatever metadata the request carried.
+        let modern = matches!(request.era, Era::Modern(_)) && request.method != "initialize";
         let params = &request.params;
         let (result, cacheable) = match request.method.as_str() {
             "initialize" => (self.initialize(params), false),
@@ -195,7 +201,16 @@ impl McpServer {
             "tools/list" => (self.mcp_tools(), true),
             "tools/call" => (self.mcp_call(params).await?, false),
             "resources/list" => (self.list_resources(), true),
-            "resources/read" => (self.read_resource(resource_uri(params)?)?, true),
+            "resources/read" => {
+                let uri = resource_uri(params)?;
+                let result = self
+                    .read_resource(uri)
+                    .map_err(|error| error.into_rpc_error(uri))?;
+                (result, true)
+            }
+            // No resource templates; answered so clients that list them on
+            // seeing the resources capability don't log an error.
+            "resources/templates/list" => (serde_json::json!({ "resourceTemplates": [] }), true),
             other => {
                 return Err(RpcError::new(
                     protocol::METHOD_NOT_FOUND,
@@ -264,7 +279,7 @@ impl McpServer {
             .and_then(|value| value.as_str())
             .ok_or_else(|| RpcError::invalid_params("tools/call needs a string name"))?;
         let arguments = match params.get("arguments") {
-            None => serde_json::json!({}),
+            None | Some(serde_json::Value::Null) => serde_json::json!({}),
             Some(arguments @ serde_json::Value::Object(_)) => arguments.clone(),
             Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
         };
@@ -337,8 +352,10 @@ impl McpServer {
             "resources/read" => {
                 let params = request.get("params").unwrap_or(request);
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-                self.read_resource(uri)
-                    .unwrap_or_else(|error| serde_json::json!({ "error": {"code": error.code, "message": error.message} }))
+                self.read_resource(uri).unwrap_or_else(|error| {
+                    let (code, message) = error.into_bare_error(uri);
+                    serde_json::json!({ "error": {"code": code, "message": message} })
+                })
             }
             _ => serde_json::json!({
                 "error": {"code": -32601, "message": "Method not found"}
@@ -397,7 +414,7 @@ impl McpServer {
     }
 
     /// Read an Impulse resource by URI.
-    fn read_resource(&self, uri: &str) -> Result<serde_json::Value, RpcError> {
+    fn read_resource(&self, uri: &str) -> Result<serde_json::Value, ResourceError> {
         let base = &self.ctx.impulse_dir;
 
         let filename = match uri {
@@ -405,12 +422,7 @@ impl McpServer {
             "impulse://history" => "HISTORY.jsonl",
             "impulse://live-state" => "LIVE_STATE.json",
             "impulse://config" => "config.json",
-            _ => {
-                return Err(RpcError::invalid_params(format!(
-                    "Unknown resource URI: {}",
-                    uri
-                )));
-            }
+            _ => return Err(ResourceError::UnknownUri),
         };
 
         let path = base.join(filename);
@@ -425,10 +437,58 @@ impl McpServer {
                     }]
                 }))
             }
-            Err(e) => Err(RpcError::new(
+            Err(error) => Err(ResourceError::Unreadable { filename, error }),
+        }
+    }
+}
+
+/// Why a resource could not be read.
+#[derive(Debug)]
+enum ResourceError {
+    /// The URI names no Impulse resource.
+    UnknownUri,
+    /// The resource's file could not be read.
+    Unreadable {
+        filename: &'static str,
+        error: std::io::Error,
+    },
+}
+
+impl ResourceError {
+    /// The JSON-RPC error. A known resource whose file is absent is not
+    /// listed by `resources/list` either, so to the client it does not
+    /// exist, and MCP asks for -32602 then; other read failures are -32603.
+    fn into_rpc_error(self, uri: &str) -> RpcError {
+        let data = Some(serde_json::json!({ "uri": uri }));
+        match self {
+            Self::UnknownUri => RpcError {
+                data,
+                ..RpcError::invalid_params(format!("Unknown resource URI: {uri}"))
+            },
+            Self::Unreadable { error, .. } if error.kind() == std::io::ErrorKind::NotFound => {
+                RpcError {
+                    data,
+                    ..RpcError::invalid_params(format!("Resource not found: {uri}"))
+                }
+            }
+            Self::Unreadable { filename, error } => RpcError::new(
                 protocol::INTERNAL_ERROR,
-                format!("Failed to read {}: {}", filename, e),
-            )),
+                format!("Failed to read {filename}: {error}"),
+            ),
+        }
+    }
+
+    /// The code and message in the older Impulse shape, which is unchanged.
+    fn into_bare_error(self, uri: &str) -> (i64, String) {
+        match self {
+            Self::UnknownUri => (
+                protocol::INVALID_PARAMS,
+                format!("Unknown resource URI: {uri}"),
+            ),
+            Self::Unreadable { filename, error } => (
+                protocol::INTERNAL_ERROR,
+                format!("Failed to read {filename}: {error}"),
+            ),
         }
     }
 }
@@ -930,7 +990,7 @@ mod tests {
 
     // ── JSON-RPC / MCP protocol ──────────────────────────────────────────
 
-    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#;
+    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
 
     fn probe_server() -> (McpServer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let read_calls = Arc::new(AtomicUsize::new(0));
@@ -1206,7 +1266,23 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"impulse://genome"}}"#,
         )
         .await;
-        assert_eq!(missing["error"]["code"], protocol::INTERNAL_ERROR);
+        // A known resource whose file is absent doesn't exist for the
+        // client (it isn't listed), which MCP answers with -32602.
+        assert_eq!(missing["error"]["code"], protocol::INVALID_PARAMS);
+        assert_eq!(missing["error"]["data"]["uri"], "impulse://genome");
+
+        let templates = rpc(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"resources/templates/list","params":{{{MODERN_META}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(
+            templates["result"]["resourceTemplates"],
+            serde_json::json!([])
+        );
+        assert!(templates["result"]["ttlMs"].is_u64());
 
         let no_uri = rpc(
             &server,
@@ -1232,5 +1308,75 @@ mod tests {
         let bare = rpc(&server, r#"{"method":"tools/list"}"#).await;
         assert!(bare.get("jsonrpc").is_none());
         assert!(bare["tools"][0]["input_schema"].is_object());
+    }
+
+    #[tokio::test]
+    async fn initialize_stays_a_handshake_result_even_with_modern_metadata() {
+        let init = rpc(
+            &test_server(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":"2025-11-25",{MODERN_META}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert!(init["result"].get("resultType").is_none());
+        assert!(init["result"].get("_meta").is_none());
+    }
+
+    #[tokio::test]
+    async fn null_arguments_are_no_arguments() {
+        let (server, read_calls, _) = probe_server();
+        let call = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_probe","arguments":null}}"#,
+        )
+        .await;
+        assert_eq!(call["result"]["isError"], false);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_connections_speak_json_rpc_and_skip_notifications() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::new(test_server());
+        let serving = tokio::spawn({
+            let server = server.clone();
+            async move { server.serve_listener(listener).await }
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        writer
+            .write_all(
+                concat!(
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":"t","method":"tools/list"}"#,
+                    "\n",
+                    r#"{"method":"tools/list"}"#,
+                    "\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let first: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first["jsonrpc"], "2.0");
+        assert_eq!(first["id"], "t", "the notification must get no reply");
+        assert!(first["result"]["tools"].is_array());
+
+        let second: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(second.get("jsonrpc").is_none());
+        assert!(second["tools"].is_array());
+
+        serving.abort();
     }
 }

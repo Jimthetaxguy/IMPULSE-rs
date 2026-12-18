@@ -26,8 +26,9 @@ fn stdio_server_speaks_only_json_rpc_on_stdout() {
     let requests = [
         r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "",
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-        r#"{"jsonrpc":"2.0","id":"discover","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        r#"{"jsonrpc":"2.0","id":"discover","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
     ];
     {
         let mut stdin = child.stdin.take().unwrap();
@@ -64,6 +65,15 @@ fn stdio_server_speaks_only_json_rpc_on_stdout() {
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(replies[1]["id"], 1);
     assert!(!replies[1]["result"]["tools"].as_array().unwrap().is_empty());
+    // A handshake-era session gets handshake-era results.
+    assert!(replies[1]["result"].get("resultType").is_none());
     assert_eq!(replies[2]["id"], "discover");
-    assert_eq!(replies[2]["result"]["resultType"], "complete");
+    let discover = &replies[2]["result"];
+    assert_eq!(discover["resultType"], "complete");
+    assert_eq!(
+        discover["supportedVersions"],
+        serde_json::json!(["2026-07-28"])
+    );
+    assert!(discover["ttlMs"].is_u64());
+    assert_eq!(discover["cacheScope"], "private");
 }

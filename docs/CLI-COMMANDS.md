@@ -143,17 +143,25 @@ passing.
 over stdio. It accepts both protocol eras on the same connection:
 
 - **2026-07-28 (stateless):** no handshake. Each request names its revision in
-  `params._meta["io.modelcontextprotocol/protocolVersion"]`; `server/discover` lists the supported
-  revisions and capabilities. Results carry `resultType`, `_meta["io.modelcontextprotocol/serverInfo"]`,
-  and, for list and read results, `ttlMs` (5000) and `cacheScope` (`private`). An unknown revision
-  gets error -32022 with the supported list.
+  `params._meta["io.modelcontextprotocol/protocolVersion"]` and carries
+  `_meta["io.modelcontextprotocol/clientCapabilities"]` (a request without it gets -32602).
+  `server/discover` lists the revisions that metadata may name (2026-07-28) and the capabilities.
+  Results carry `resultType`, `_meta["io.modelcontextprotocol/serverInfo"]`, and, for discover,
+  list and read results, `ttlMs` (5000) and `cacheScope` (`private`). Any other revision in
+  metadata gets error -32022 with that list.
 - **2025-11-25 and earlier:** `initialize` negotiates one of 2025-11-25, 2025-06-18, 2025-03-26 or
   2024-11-05, falling back to the newest when the client asks for another. `ping` still answers.
+  These revisions are reached only through `initialize`, not through request metadata.
 
-Methods: `tools/list`, `tools/call`, `resources/list`, `resources/read`. Tools run with the MCP
-execution origin, so capabilities stay deny-by-default: a denied or failing tool comes back as a
-result with `isError: true`, while an unknown tool or bad arguments is a -32602 protocol error.
-Notifications get no reply. On stdio, stdout carries only protocol messages.
+Methods: `initialize`, `ping` (handshake era), `server/discover`, `tools/list`, `tools/call`,
+`resources/list`, `resources/read` and `resources/templates/list` (always empty). Tools run with
+the MCP execution origin, so capabilities stay deny-by-default. An unknown tool or a malformed
+call (no name, `arguments` that is not an object) is a -32602 protocol error; a denied tool, a
+failing tool or invalid argument values come back as a result with `isError: true`. A resource
+whose file doesn't exist yet is -32602, as MCP asks for a resource that does not exist.
+Notifications, client responses and blank lines get no reply. On stdio, stdout carries only
+protocol messages. A line over 10 MB gets one error with a null id and then ends the session,
+because the rest of the line can't be skipped safely.
 
 A line without a `"jsonrpc"` member is answered in the older Impulse shape
 (`{"method": ..., "params": ...}` in, a bare result out), so existing scripts keep working.

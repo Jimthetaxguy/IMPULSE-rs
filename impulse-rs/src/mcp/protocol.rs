@@ -46,15 +46,18 @@ pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// `LIVE_STATE.json` change often, so the hint stays short.
 pub const CACHE_TTL_MS: u64 = 5_000;
 
-/// Every supported version, modern first, as advertised by `server/discover`
-/// and in `UnsupportedProtocolVersionError`.
+/// The versions a client may name in request `_meta`, as advertised by
+/// `server/discover` and in `UnsupportedProtocolVersionError`. Legacy
+/// revisions are reached only through `initialize`, so they are not listed:
+/// a client told to pick from this list must not pick one it would then be
+/// refused.
 pub fn supported_versions() -> Vec<&'static str> {
-    MODERN_VERSIONS
-        .iter()
-        .chain(LEGACY_VERSIONS.iter())
-        .copied()
-        .collect()
+    MODERN_VERSIONS.to_vec()
 }
+
+/// The `_meta` key that 2026-07-28 requests must carry with the client's
+/// capabilities.
+pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 
 /// Which revision family a JSON-RPC request is served under.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +123,10 @@ pub enum Incoming {
 
 /// Classify one input line.
 pub fn parse_line(line: &str) -> Incoming {
+    // A blank line is not a message; answering it would only add noise.
+    if line.trim().is_empty() {
+        return Incoming::Notification;
+    }
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(err) => {
@@ -140,15 +147,23 @@ pub fn parse_line(line: &str) -> Incoming {
     let Some(version) = object.get("jsonrpc") else {
         return Incoming::Bare(value);
     };
-    // A request id may be a string or a number. A null or malformed id can't
+    // A response the client sends back (it has no method) needs no answer;
+    // this server never sends requests, so there is nothing to match it to.
+    if !object.contains_key("method")
+        && (object.contains_key("result") || object.contains_key("error"))
+    {
+        return Incoming::Notification;
+    }
+    // MCP request ids are strings or integers. A null or malformed id can't
     // be echoed safely, so it is answered with a null id.
     let id = match object.get("id") {
         None => None,
-        Some(id @ (Value::String(_) | Value::Number(_))) => Some(id.clone()),
+        Some(id @ Value::String(_)) => Some(id.clone()),
+        Some(id @ Value::Number(n)) if n.is_i64() || n.is_u64() => Some(id.clone()),
         Some(_) => {
             return Incoming::Reject(error_response(
                 Value::Null,
-                &RpcError::new(INVALID_REQUEST, "Request id must be a string or a number"),
+                &RpcError::new(INVALID_REQUEST, "Request id must be a string or an integer"),
             ))
         }
     };
@@ -164,7 +179,7 @@ pub fn parse_line(line: &str) -> Incoming {
         return reject(RpcError::new(INVALID_REQUEST, "Request has no method"));
     };
     let params = match object.get("params") {
-        None => Value::Object(Map::new()),
+        None | Some(Value::Null) => Value::Object(Map::new()),
         Some(params @ Value::Object(_)) => params.clone(),
         Some(_) => return reject(RpcError::invalid_params("params must be an object")),
     };
@@ -177,6 +192,18 @@ pub fn parse_line(line: &str) -> Incoming {
     {
         None => Era::Legacy,
         Some(Value::String(requested)) if MODERN_VERSIONS.contains(&requested.as_str()) => {
+            // 2026-07-28 makes client capabilities a required request field.
+            let capabilities = params
+                .get("_meta")
+                .and_then(|meta| meta.get(META_CLIENT_CAPABILITIES));
+            if !matches!(capabilities, Some(Value::Object(_))) {
+                return Incoming::Reject(error_response(
+                    id,
+                    &RpcError::invalid_params(format!(
+                        "_meta must carry {META_CLIENT_CAPABILITIES} as an object"
+                    )),
+                ));
+            }
             Era::Modern(requested.clone())
         }
         Some(requested) => {
@@ -287,9 +314,69 @@ mod tests {
     #[test]
     fn a_request_naming_a_modern_version_is_modern() {
         let request = request(
-            r#"{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+            r#"{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
         );
         assert_eq!(request.era, Era::Modern("2026-07-28".into()));
+    }
+
+    #[test]
+    fn a_modern_request_without_client_capabilities_is_malformed() {
+        let response = rejected(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        );
+        assert_eq!(response["id"], json!(5));
+        assert_eq!(response["error"]["code"], json!(INVALID_PARAMS));
+    }
+
+    #[test]
+    fn the_advertised_versions_are_the_ones_request_metadata_may_name() {
+        // A client picks from `supportedVersions`; listing a revision that
+        // request metadata then refuses would send it round in circles.
+        for version in supported_versions() {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{"_meta":{{"{META_PROTOCOL_VERSION}":"{version}","{META_CLIENT_CAPABILITIES}":{{}}}}}}}}"#
+            );
+            assert!(
+                matches!(parse_line(&line), Incoming::Request(_)),
+                "{version}"
+            );
+        }
+        for version in LEGACY_VERSIONS {
+            assert!(!supported_versions().contains(version));
+        }
+    }
+
+    #[test]
+    fn blank_lines_and_client_responses_get_no_reply() {
+        assert_eq!(parse_line(""), Incoming::Notification);
+        assert_eq!(parse_line("   \t"), Incoming::Notification);
+        assert_eq!(
+            parse_line(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#),
+            Incoming::Notification
+        );
+        assert_eq!(
+            parse_line(r#"{"jsonrpc":"2.0","id":9,"error":{"code":-1,"message":"x"}}"#),
+            Incoming::Notification
+        );
+    }
+
+    #[test]
+    fn null_params_are_absent_params_and_ids_must_be_integers_or_strings() {
+        let request = request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}"#);
+        assert_eq!(request.params, json!({}));
+
+        let fractional = rejected(r#"{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}"#);
+        assert_eq!(fractional["error"]["code"], json!(INVALID_REQUEST));
+        assert_eq!(fractional["id"], Value::Null);
+
+        assert_eq!(
+            request_id(r#"{"jsonrpc":"2.0","id":-3,"method":"tools/list"}"#),
+            json!(-3)
+        );
+    }
+
+    fn request_id(line: &str) -> Value {
+        request(line).id
     }
 
     #[test]
