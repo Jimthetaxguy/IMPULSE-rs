@@ -187,6 +187,11 @@ resource is listed whenever the file is within the read roots, so a read of an i
 `config.json` can still fail with -32603.
 A voice peer that confirms a `bash_exec` or `python_exec` call can still read any file the command
 can, `config.json` included; only the trusted stdio peer can confirm such a call.
+The server starts even when the Impulse folder doesn't exist yet, since a client may launch it
+from any directory. It doesn't create the folder; it serves without the capabilities manifest,
+lists no resources until the files exist, and says so once on stderr. `impulse-rs init` with the
+same `--impulse-dir` creates the folder. A manifest that can't be updated is also reported on
+stderr rather than stopping the server.
 Notifications, client responses and blank lines get no reply. On stdio, stdout carries only
 protocol messages. A line over 10 MB gets one error with a null id and then ends the session,
 because the rest of the line can't be skipped safely.
