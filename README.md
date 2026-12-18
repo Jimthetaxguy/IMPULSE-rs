@@ -185,11 +185,14 @@ duplicate producer execution. This is not crash-safe exactly-once execution: if 
 after a command/model side effect but before its receipt is durably stored, a retry can run that
 producer again. The durable producer reservation journal (`PRODUCER_RESERVATIONS.json`) now
 reconciles such interrupted runs to `needs_rerun` instead of repeating them silently.
-The next forcing function is one process-level workflow that launches Builder and Supervisor
-runtimes through acceptance and observes exactly one staged candidate. Stronger same-user actor
-authorization and multi-workspace daemon routing remain open; explicit candidate promotion and
-dismissal come later. Session, memory, hook, and verification commands remain available through
-`cargo run -- --help`.
+One process-level test now runs that whole chain against the real daemon binary: the Builder's
+claim, daemon-run verification, a Supervisor review by the daemon's own configured API agent, and
+operator approval stage exactly one daemon-profiled candidate, which the operator then promotes
+from the CLI (`real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_candidate` in
+`tests/governed_process_flow.rs`). Its Supervisor provider is a loopback stub reached through
+`ANTHROPIC_BASE_URL`, so it makes no network call and spends nothing. Stronger same-user actor
+authorization and multi-workspace daemon routing remain open. Session, memory, hook, and
+verification commands remain available through `cargo run -- --help`.
 
 The current desktop daemon attachment is single-project: a governed launch must target the project
 root bound to the running daemon. Registering additional cockpit workspace entries does not yet

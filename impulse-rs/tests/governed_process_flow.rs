@@ -61,6 +61,13 @@ fn run_git(root: &Path, args: &[&str]) -> String {
 }
 
 fn init_rust_repo() -> (tempfile::TempDir, String, String) {
+    init_rust_repo_with(|_| {})
+}
+
+/// `configure` runs after `impulse init` and before the initial commit, so
+/// anything it writes to the tracked `.impulse/config.json` is part of the
+/// clean Git subject rather than a later dirty change.
+fn init_rust_repo_with(configure: impl FnOnce(&Path)) -> (tempfile::TempDir, String, String) {
     let repo = tempfile::Builder::new()
         .prefix("igp-")
         .tempdir_in("/tmp")
@@ -108,6 +115,7 @@ fn init_rust_repo() -> (tempfile::TempDir, String, String) {
         .lines()
         .any(|line| line == ".impulse/LIVE_STATE.json"));
     assert!(!gitignore.lines().any(|line| line == ".impulse/"));
+    configure(repo.path());
     run_git(
         repo.path(),
         &[
@@ -626,4 +634,452 @@ async fn real_daemon_accepted_run_candidate_is_stable_across_replay_and_restart(
         pending_before - 1
     );
     drop(restarted);
+}
+
+/// The API key the Supervisor stub accepts. It is a fixed test value, not a
+/// credential, and only ever travels to the loopback stub below.
+const STUB_SUPERVISOR_KEY: &str = "impulse-test-stub-key-not-a-credential";
+
+/// What the loopback Supervisor stub saw. Requests carrying any other API key
+/// are refused and counted, so a real key inherited from the developer's
+/// environment would fail the test instead of being used.
+#[derive(Default)]
+struct StubSupervisorLog {
+    calls: usize,
+    paths: Vec<String>,
+    foreign_keys: usize,
+}
+
+/// The payload text of the first user message of an Anthropic Messages body,
+/// whether its content is a plain string or a list of text blocks.
+fn first_user_text(body: &serde_json::Value) -> String {
+    let message = body["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().find(|m| m["role"] == "user"))
+        .expect("Supervisor request must carry a user message");
+    match &message["content"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        other => panic!("unexpected user content shape: {other}"),
+    }
+}
+
+/// Serves one HTTP/1.1 request on `stream`: an Anthropic Messages call whose
+/// reply echoes the daemon's own bounded review payload as a strict
+/// `recommend_accept` envelope. Only the Supervisor turn is stubbed; every
+/// other step of the flow is a real producer in the real daemon binary.
+fn serve_stub_supervisor_request(
+    mut stream: std::net::TcpStream,
+    log: &std::sync::Mutex<StubSupervisorLog>,
+    rationale: &str,
+) {
+    use std::io::{BufRead, BufReader, Write};
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    let mut content_length = 0usize;
+    let mut api_key = None;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap();
+            } else if name.eq_ignore_ascii_case("x-api-key") {
+                api_key = Some(value.to_string());
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body).unwrap();
+
+    let (status, reply) = {
+        let mut log = log.lock().unwrap();
+        log.calls += 1;
+        log.paths.push(path);
+        if api_key.as_deref() != Some(STUB_SUPERVISOR_KEY) {
+            log.foreign_keys += 1;
+            (
+                "401 Unauthorized",
+                serde_json::json!({"type": "error", "error": {"type": "authentication_error", "message": "stub refuses any other key"}}),
+            )
+        } else {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_str(&first_user_text(&request)).expect("review payload is JSON");
+            let envelope = serde_json::json!({
+                "contract_version": payload["contract_version"],
+                "task_id": payload["task_id"],
+                "task_revision": payload["task_revision"],
+                "claim_id": payload["claim_id"],
+                "verification_id": payload["verification_id"],
+                "subject_revision": payload["subject_revision"],
+                "acceptance_criteria_count": payload["acceptance_criteria_count"],
+                "acceptance_criteria_digest": payload["acceptance_criteria_digest"],
+                "verdict": "recommend_accept",
+                "rationale": rationale,
+            });
+            (
+                "200 OK",
+                serde_json::json!({
+                    "id": "msg_stub_supervisor",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": request["model"],
+                    "content": [{"type": "text", "text": envelope.to_string()}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}
+                }),
+            )
+        }
+    };
+    let reply = reply.to_string();
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        reply.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Starts the loopback Supervisor stub and returns its base URL.
+fn start_stub_supervisor(
+    rationale: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<StubSupervisorLog>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let log = std::sync::Arc::new(std::sync::Mutex::new(StubSupervisorLog::default()));
+    let served = log.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            serve_stub_supervisor_request(stream, &served, rationale);
+        }
+    });
+    (base_url, log)
+}
+
+/// Starts the daemon with its API Supervisor pointed at the loopback stub.
+/// Every provider key and proxy the developer's shell might carry is removed,
+/// so the only key the daemon can send is the stub's test value and the only
+/// place it can send it is the stub.
+fn start_daemon_with_stub_supervisor(repo: &Path, base_url: &str) -> (DaemonGuard, PathBuf) {
+    let impulse_dir = repo.join(".impulse");
+    let socket = impulse_dir.join("sockets").join("impulse.sock");
+    let mut command = Command::new(IMPULSE_BIN);
+    command
+        .args(["-c"])
+        .arg(&impulse_dir)
+        .arg("daemon")
+        .current_dir(repo)
+        .env("IMPULSE_TEST_MODE", "1")
+        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_API_KEY", STUB_SUPERVISOR_KEY)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
+    for inherited in [
+        "CLAUDE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "MINIMAX_API_KEY",
+        "MINIMAX_BASE_URL",
+        "IMPULSE_PROVIDER",
+        "IMPULSE_MODEL",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env_remove(inherited);
+    }
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("daemon must launch");
+    for _ in 0..200 {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            return (DaemonGuard { child: Some(child) }, socket);
+        }
+        if let Some(status) = child.try_wait().expect("poll daemon child") {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("daemon exited as {status}: {stderr}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("daemon socket did not become ready at {}", socket.display());
+}
+
+/// Runs one control-CLI command as the Builder child would, with the routing
+/// environment a profiled launch hands it.
+fn control_cli(repo: &Path, socket: &Path, project_id: &str, task_id: &str, args: &str) -> Vec<u8> {
+    let output = Command::new("sh")
+        .args(["-c", &format!("\"$IMPULSE_CONTROL_CLI\" --daemon {args}")])
+        .current_dir(repo)
+        .env("IMPULSE_CONTROL_CLI", IMPULSE_BIN)
+        .env("IMPULSE_SOCKET_PATH", socket)
+        .env("IMPULSE_PROJECT_ID", project_id)
+        .env("IMPULSE_GOVERNED_TASK_ID", task_id)
+        .output()
+        .expect("control CLI must launch");
+    assert!(
+        output.status.success(),
+        "`{args}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// The README's forcing function, as one process-level run: a real daemon
+/// binary takes a profiled Builder task from claim through daemon-run
+/// verification, a daemon-run Supervisor review by its own configured API
+/// agent, and operator approval, and stages exactly one daemon-profiled
+/// memory candidate, which the operator then promotes from the CLI.
+///
+/// The Supervisor's provider is a loopback stub reached through
+/// `ANTHROPIC_BASE_URL`, so the test makes no network call and spends nothing.
+#[tokio::test]
+async fn real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_candidate() {
+    let supervisor_rationale = "stub-supervisor-rationale-must-not-become-memory";
+    let (base_url, stub_log) = start_stub_supervisor(supervisor_rationale);
+    let (repo, project_id, oid) = init_rust_repo_with(|root| {
+        let configure = Command::new(IMPULSE_BIN)
+            .arg("-c")
+            .arg(root.join(".impulse"))
+            .args(["agent-configure", "--provider", "anthropic"])
+            .current_dir(root)
+            .output()
+            .expect("agent-configure must launch");
+        assert!(
+            configure.status.success(),
+            "agent-configure failed: {}",
+            String::from_utf8_lossy(&configure.stderr)
+        );
+    });
+    let memory_path = repo.path().join(".impulse/MEMORY.jsonl");
+    let genome_path = repo.path().join(".impulse/GENOME.md");
+    let genome_before = std::fs::read(&genome_path).unwrap();
+    let memory_before = read_optional(&memory_path);
+    let (daemon, socket) = start_daemon_with_stub_supervisor(repo.path(), &base_url);
+    let client = DaemonClient::new(socket.clone());
+
+    let assignment = canonical_governed_builder_assignment();
+    let compatibility = AgentRegistry::builtin()
+        .evaluate_role_compatibility(&AgentPlatformId::try_new("ion").unwrap(), &assignment)
+        .unwrap();
+    let registration = GovernedTaskRegistration::builder(
+        "proof-register",
+        "proof-task",
+        project_id.clone(),
+        repo.path().display().to_string(),
+        "prove one profiled run reaches acceptance through daemon-owned producers",
+        "proof-builder",
+        "ion",
+    )
+    .acceptance_criteria(vec!["the committed Rust workspace passes".to_string()])
+    .verification_profile(GovernedVerificationProfile::RustWorkspaceV1)
+    .initial_subject_revision(oid.clone())
+    .role_assignment(assignment)
+    .role_compatibility(compatibility)
+    .build()
+    .unwrap();
+    let registered = task_from_response(
+        client
+            .send(DaemonRequest::RegisterGovernedTask { registration })
+            .await
+            .unwrap(),
+    );
+    let running = mutate_task(
+        &client,
+        &registered,
+        "proof-running",
+        GovernedTaskMutation::MarkRunning {
+            actor: GovernedActor {
+                kind: GovernedActorKind::System,
+                id: "proof-process-test".to_string(),
+            },
+        },
+    )
+    .await;
+    let task_id = running.id.as_str().to_string();
+
+    let worker_prose = "proof-worker-prose-must-not-become-memory";
+    let claimed: GovernedTaskRun = serde_json::from_slice(&control_cli(
+        repo.path(),
+        &socket,
+        &project_id,
+        &task_id,
+        &format!("governed-claim --summary '{worker_prose}' --json"),
+    ))
+    .unwrap();
+    assert_eq!(claimed.latest_claim().unwrap().actor.id, "proof-builder");
+
+    let verified: GovernedTaskRun = serde_json::from_slice(&control_cli(
+        repo.path(),
+        &socket,
+        &project_id,
+        &task_id,
+        "governed-verify --json",
+    ))
+    .unwrap();
+    assert_eq!(
+        verified.review_state,
+        GovernedReviewState::AwaitingSupervisor
+    );
+    assert!(verified
+        .latest_verification()
+        .unwrap()
+        .commands
+        .iter()
+        .all(|command| command.success));
+    assert_eq!(
+        stub_log.lock().unwrap().calls,
+        0,
+        "verification is not a model turn"
+    );
+
+    let reviewed: GovernedTaskRun = serde_json::from_slice(&control_cli(
+        repo.path(),
+        &socket,
+        &project_id,
+        &task_id,
+        "governed-review --json",
+    ))
+    .unwrap();
+    {
+        let log = stub_log.lock().unwrap();
+        assert_eq!(
+            log.calls, 1,
+            "the Supervisor review is exactly one model turn"
+        );
+        assert_eq!(
+            log.foreign_keys, 0,
+            "the daemon sent a key other than the stub's"
+        );
+        assert_eq!(log.paths, vec!["/v1/messages".to_string()]);
+    }
+    assert_eq!(reviewed.review_state, GovernedReviewState::AwaitingOperator);
+    let verdict = reviewed.latest_supervisor_verdict().unwrap();
+    assert_eq!(verdict.verdict, SupervisorVerdictKind::RecommendAccept);
+    assert_eq!(verdict.actor.kind, GovernedActorKind::Supervisor);
+    assert!(
+        verdict.actor.id.starts_with("impulse-agent:api:anthropic:"),
+        "the verdict must be bound to the daemon's own API Supervisor, got {}",
+        verdict.actor.id
+    );
+    let before_approval: ProjectOpsSnapshot =
+        ok_from_response(client.send(DaemonRequest::GetOpsSnapshot).await.unwrap());
+    assert!(
+        before_approval.memory_candidates.is_empty(),
+        "a model recommendation alone must never stage a candidate"
+    );
+
+    let operator_prose = "proof-operator-rationale-must-not-become-memory";
+    let accepted = mutate_task(
+        &client,
+        &reviewed,
+        "proof-approve",
+        GovernedTaskMutation::RecordOperatorDecision {
+            decision: OperatorDecisionInput {
+                actor: GovernedActor {
+                    kind: GovernedActorKind::Operator,
+                    id: "proof-operator".to_string(),
+                },
+                supervisor_verdict_id: verdict.id.clone(),
+                decision: OperatorDecisionKind::Approve,
+                rationale: operator_prose.to_string(),
+            },
+        },
+    )
+    .await;
+    assert_eq!(accepted.review_state, GovernedReviewState::Accepted);
+
+    let snapshot: ProjectOpsSnapshot =
+        ok_from_response(client.send(DaemonRequest::GetOpsSnapshot).await.unwrap());
+    assert_eq!(
+        snapshot.memory_candidates.len(),
+        1,
+        "one accepted run stages exactly one candidate"
+    );
+    let candidate = snapshot.memory_candidates[0].clone();
+    candidate.validate_shape().unwrap();
+    assert_eq!(candidate.status, MemoryCandidateStatus::PendingReview);
+    // Daemon-run claim, verification and review label the evidence
+    // daemon-profiled, and the client presented this daemon run's operator
+    // capability with the approval (ADR-0018).
+    assert_eq!(
+        candidate.source_assurance,
+        AcceptedRunSourceAssurance::DaemonProfiledEvidenceAuthenticatedOperator
+    );
+    assert_eq!(candidate.governed_task_id, accepted.id);
+    assert_eq!(candidate.subject_revision, oid);
+    let serialized = serde_json::to_string(&candidate).unwrap();
+    for excluded in [worker_prose, supervisor_rationale, operator_prose] {
+        assert!(
+            !serialized.contains(excluded),
+            "candidate leaked excluded prose: {excluded}"
+        );
+    }
+    assert_eq!(read_optional(&memory_path), memory_before);
+
+    let promote = Command::new(IMPULSE_BIN)
+        .arg("-c")
+        .arg(repo.path().join(".impulse"))
+        .args(["--daemon", "memory-review", "promote"])
+        .arg(candidate.id.as_str())
+        .args(["--project-id", &project_id, "--actor", "proof-operator"])
+        .current_dir(repo.path())
+        .env("IMPULSE_SOCKET_PATH", &socket)
+        .output()
+        .expect("memory-review promote must launch");
+    assert!(
+        promote.status.success(),
+        "promote failed: {}",
+        String::from_utf8_lossy(&promote.stderr)
+    );
+    let promoted: ProjectOpsSnapshot =
+        ok_from_response(client.send(DaemonRequest::GetOpsSnapshot).await.unwrap());
+    assert_eq!(promoted.memory_candidates.len(), 1);
+    assert!(
+        !matches!(
+            promoted.memory_candidates[0].status,
+            MemoryCandidateStatus::PendingReview
+        ),
+        "promotion must decide the one candidate"
+    );
+    let memory_after =
+        std::fs::read_to_string(&memory_path).expect("promotion writes MEMORY.jsonl");
+    assert!(memory_after.contains(candidate.id.as_str()));
+    for excluded in [worker_prose, supervisor_rationale, operator_prose] {
+        assert!(!memory_after.contains(excluded));
+    }
+    assert_eq!(std::fs::read(&genome_path).unwrap(), genome_before);
+    assert_eq!(stub_log.lock().unwrap().calls, 1);
+    drop(daemon);
 }
