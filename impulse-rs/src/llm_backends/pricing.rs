@@ -194,12 +194,22 @@ impl PriceTable {
         if let Some(price) = self.entries.get(bare) {
             return Some(*price);
         }
+        if let Some(base) = strip_iso_date_suffix(bare) {
+            return self.entries.get(base).copied();
+        }
         let (base, suffix) = bare.rsplit_once(['-', '@'])?;
         let is_date = suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit());
         if !is_date {
             return None;
         }
         self.entries.get(base).copied()
+    }
+
+    /// Every model this table names, with its price, in name order.
+    pub fn models(&self) -> impl Iterator<Item = (&str, ModelPrice)> {
+        self.entries
+            .iter()
+            .map(|(name, price)| (name.as_str(), *price))
     }
 
     /// One round's estimated cost, priced by the model the provider reports.
@@ -221,6 +231,21 @@ impl PriceTable {
         self.price_for(model)
             .map(|price| price.cost_micro_usd(usage))
     }
+}
+
+/// `name` without a trailing `-YYYY-MM-DD` snapshot date (the form OpenAI
+/// reports, as in `gpt-4o-2024-08-06`), or `None` when it has none.
+fn strip_iso_date_suffix(name: &str) -> Option<&str> {
+    let split = name.len().checked_sub(11)?;
+    let (base, suffix) = name.split_at_checked(split)?;
+    let bytes = suffix.as_bytes();
+    let shaped = bytes[0] == b'-'
+        && bytes[5] == b'-'
+        && bytes[8] == b'-'
+        && [1, 2, 3, 4, 6, 7, 9, 10]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit());
+    (shaped && !base.is_empty()).then_some(base)
 }
 
 #[cfg(test)]
@@ -257,6 +282,18 @@ mod tests {
         assert_eq!(table.price_for("claude-sonnet-4-6-preview"), None);
         assert_eq!(table.price_for("gpt-4o"), None);
         assert_eq!(table.price_for(""), None);
+    }
+
+    #[test]
+    fn test_price_for_matches_an_iso_dated_snapshot() {
+        let gpt = ModelPrice::flat(2_500_000, 10_000_000);
+        let table = PriceTable::empty().with_price("gpt-4o", gpt);
+        assert_eq!(table.price_for("gpt-4o-2024-08-06"), Some(gpt));
+        // Only a whole YYYY-MM-DD date is stripped.
+        assert_eq!(table.price_for("gpt-4o-2024-08"), None);
+        assert_eq!(table.price_for("gpt-4o-2024-08-0x"), None);
+        assert_eq!(table.price_for("gpt-4o-mini-2024-07-18"), None);
+        assert_eq!(table.price_for("-2024-08-06"), None);
     }
 
     #[test]

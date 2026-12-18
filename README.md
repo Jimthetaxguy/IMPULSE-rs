@@ -311,11 +311,25 @@ is no production `MOCK_MODE` switch. Tests use fakes only inside test targets.
 | OpenAI | `OPENAI_API_KEY` | Real provider path; missing credentials fail explicitly |
 | MiniMax | `MINIMAX_API_KEY` | Real provider/harness path; missing credentials fail explicitly |
 | macOS Keychain | Native signed-in-user Keychain; live test additionally requires `IMPULSE_RUN_LIVE_KEYCHAIN_TEST=1` and explicit wire-gate approval | Deterministic native-API tests; ignored live round trip is never part of the default suite |
+| Live provider smoke test | Provider key above plus `IMPULSE_RUN_LIVE_PROVIDER_TEST=1` | Ignored test, one call, refused before calling if the worst case could pass one cent |
 | Credential socket / CLI proxy | Provider configuration; the CLI proxy may invoke Infisical, Doppler, or Vault while retaining the provider key names above | Provider contract tests |
 
-There is not yet one budget-capped, opt-in command that exercises every remote LLM provider in a
-single integration suite. Treat that as a real-systems verification gap, not as permission to add
-mock provider behavior to shipping code.
+One opt-in smoke test makes a single real call to the provider named by `IMPULSE_PROVIDER`
+(Anthropic when unset) under a one-cent spending cap. It is ignored by default and never runs in
+CI. It also requires `IMPULSE_RUN_LIVE_PROVIDER_TEST=1`, and should run only with the account
+owner's approval because it spends money:
+
+```bash
+cd impulse-rs
+IMPULSE_RUN_LIVE_PROVIDER_TEST=1 cargo test --lib live_smoke -- --ignored
+```
+
+It uses the model named by `IMPULSE_MODEL`, or the provider's default. It sends one short prompt
+with no tools and asks for at most 16 output tokens. Before calling, it prices the worst case for
+that request and refuses if the model has no price or could exceed the cap. Built-in prices cover
+Anthropic models; give another provider's model a price under `budgets.prices` in `config.json`
+to smoke-test it. A config price lower than a built-in list price is ignored for this test. Covering every provider in one run is still a
+gap, not a reason to add mock provider behavior to shipping code.
 
 ## Tests
 
