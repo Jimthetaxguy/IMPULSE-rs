@@ -100,6 +100,41 @@ where
     }
 }
 
+/// How long to wait for the daemon's version after it refused an unknown
+/// request, before showing its parse error as it came.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether the daemon's error says it has no request type named `request_type`.
+///
+/// The daemon answers a line it cannot parse with
+/// `Failed to parse request: <serde error>`, and serde names an unknown tag as
+/// ``unknown variant `Name` ``.
+fn is_unknown_request(message: &str, request_type: &str) -> bool {
+    message.starts_with("Failed to parse request:")
+        && message.contains(&format!("unknown variant `{request_type}`"))
+}
+
+/// Explain an unknown request as a version mismatch, or `None` when the
+/// daemon reports this client's own version (then the parse error is
+/// something else and is shown as it came).
+fn version_mismatch_message(request_type: &str, daemon_version: Option<u64>) -> Option<String> {
+    let ours = u64::from(crate::daemon::PROTOCOL_VERSION);
+    let theirs = match daemon_version {
+        Some(version) if version == ours => return None,
+        Some(version) => format!("protocol v{version}"),
+        None => "an older protocol that does not report its version".to_string(),
+    };
+    let restart = if daemon_version.is_some_and(|version| version > ours) {
+        "Update this impulse-rs binary to match the running daemon."
+    } else {
+        "Restart the daemon from this build: `impulse-rs daemon --stop`, then `impulse-rs daemon`."
+    };
+    Some(format!(
+        "The running daemon speaks {theirs} and does not know `{request_type}`, \
+         which this impulse-rs (protocol v{ours}) sends. {restart}"
+    ))
+}
+
 /// Message shown when a capability was found but the daemon refused it.
 ///
 /// Named as a downgrade rather than a bare failure: the caller keeps working,
@@ -284,7 +319,38 @@ impl DaemonClient {
             }
         }
 
-        exchange_line(&mut writer, &mut reader, &request, MAX_RESPONSE_SIZE).await
+        let response = exchange_line(&mut writer, &mut reader, &request, MAX_RESPONSE_SIZE).await?;
+        let DaemonResponse::Error { message } = &response else {
+            return Ok(response);
+        };
+        let request_type = crate::daemon::protocol::request_type_name(&request);
+        if !is_unknown_request(message, request_type) {
+            return Ok(response);
+        }
+        // An older daemon answers a request it has no variant for with a raw
+        // parse error that lists every request it does know. Ask it for its
+        // version on the same connection (it keeps reading after a parse
+        // error) so the caller learns what to do instead.
+        let ping = exchange_line(
+            &mut writer,
+            &mut reader,
+            &DaemonRequest::Ping,
+            MAX_RESPONSE_SIZE,
+        );
+        // Bounded on its own: if the version never comes, the parse error is
+        // still the best diagnosis and must not be lost to the overall timeout.
+        let daemon_version = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, ping).await {
+            Ok(Ok(DaemonResponse::Ok { result })) => {
+                result.get("protocol_version").and_then(|v| v.as_u64())
+            }
+            _ => return Ok(response),
+        };
+        Ok(
+            match version_mismatch_message(request_type, daemon_version) {
+                Some(message) => DaemonResponse::Error { message },
+                None => response,
+            },
+        )
     }
 
     pub async fn ping(&self) -> Result<bool> {
@@ -928,6 +994,236 @@ mod tests {
             warning.contains("declared"),
             "the message must name the provenance downgrade, not just the refusal"
         );
+    }
+
+    #[test]
+    fn test_an_unknown_request_is_recognized_from_the_daemons_real_parse_error() {
+        let error = serde_json::from_str::<DaemonRequest>(r#"{"type":"Frobnicate","data":{}}"#)
+            .unwrap_err();
+        let message = format!("Failed to parse request: {error}");
+        assert!(is_unknown_request(&message, "Frobnicate"), "{message}");
+        assert!(!is_unknown_request(&message, "Ping"), "{message}");
+        assert!(!is_unknown_request(
+            "list failed: unknown variant `Frobnicate`",
+            "Frobnicate"
+        ));
+    }
+
+    #[test]
+    fn test_version_mismatch_message_names_both_versions_and_the_fix() {
+        let ours = crate::daemon::PROTOCOL_VERSION as u64;
+        let older = version_mismatch_message("ReadBlackboardEntry", Some(ours - 1)).unwrap();
+        assert!(
+            older.contains(&format!("protocol v{}", ours - 1)),
+            "{older}"
+        );
+        assert!(older.contains(&format!("protocol v{ours}")), "{older}");
+        assert!(older.contains("`ReadBlackboardEntry`"), "{older}");
+        assert!(older.contains("impulse-rs daemon --stop"), "{older}");
+
+        let unversioned = version_mismatch_message("ReadBlackboardEntry", None).unwrap();
+        assert!(
+            unversioned.contains("does not report its version"),
+            "{unversioned}"
+        );
+
+        let newer = version_mismatch_message("ReadBlackboardEntry", Some(ours + 1)).unwrap();
+        assert!(newer.contains("Update this impulse-rs binary"), "{newer}");
+
+        assert_eq!(
+            version_mismatch_message("ReadBlackboardEntry", Some(ours)),
+            None
+        );
+    }
+
+    /// Serve one connection: answer the request with a real parse error for an
+    /// unknown tag, then answer the follow-up with `ping_result`.
+    async fn serve_an_older_daemon(
+        listener: tokio::net::UnixListener,
+        ping_result: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
+        let mut received = Vec::new();
+        for turn in 0..2 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let response = if turn == 0 {
+                let tag = value["type"].as_str().unwrap().to_string();
+                let unknown = format!(r#"{{"type":"{tag}X"}}"#);
+                let error = serde_json::from_str::<DaemonRequest>(&unknown).unwrap_err();
+                let message =
+                    format!("Failed to parse request: {error}").replace(&format!("{tag}X"), &tag);
+                serde_json::json!({"type": "Error", "data": {"message": message}})
+            } else {
+                serde_json::json!({"type": "Ok", "data": {"result": ping_result.clone()}})
+            };
+            received.push(value);
+            writer
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        }
+        received
+    }
+
+    fn blackboard_list_request() -> impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+        impulse_ops::blackboard_wiring::ListBlackboardEntriesRequest {
+            project_id: "demo".into(),
+            prefix: None,
+            after: None,
+            limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_older_daemon_reports_its_version_instead_of_a_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let older = crate::daemon::PROTOCOL_VERSION as u64 - 1;
+        let server = tokio::spawn(serve_an_older_daemon(
+            listener,
+            serde_json::json!({"pong": true, "protocol_version": older}),
+        ));
+
+        let client = DaemonClient::new(socket);
+        let error = client
+            .list_blackboard_entries(blackboard_list_request())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("protocol v{older}")), "{error}");
+        assert!(error.contains("`ListBlackboardEntries`"), "{error}");
+        assert!(error.contains("impulse-rs daemon --stop"), "{error}");
+        assert!(!error.contains("expected one of"), "{error}");
+
+        let received = server.await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(
+            received[1]["type"], "Ping",
+            "the version is asked on the same connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_parse_error_from_a_same_version_daemon_is_shown_as_it_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(serve_an_older_daemon(
+            listener,
+            serde_json::json!({"pong": true, "protocol_version": crate::daemon::PROTOCOL_VERSION}),
+        ));
+
+        let client = DaemonClient::new(socket);
+        let response = client
+            .send(DaemonRequest::ListBlackboardEntries {
+                request: blackboard_list_request(),
+            })
+            .await
+            .unwrap();
+        match response {
+            DaemonResponse::Error { message } => {
+                assert!(message.starts_with("Failed to parse request:"), "{message}")
+            }
+            other => panic!("expected the daemon's own error, received {other:?}"),
+        }
+        let received = server.await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[1]["type"], "Ping", "the version was asked");
+    }
+
+    /// Answer one request with the daemon's real parse error for an unknown
+    /// `ListBlackboardEntries`, and return the halves so the caller decides
+    /// what happens next.
+    async fn refuse_as_unknown(
+        listener: tokio::net::UnixListener,
+    ) -> (
+        BufReader<tokio::io::ReadHalf<UnixStream>>,
+        tokio::io::WriteHalf<UnixStream>,
+    ) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let error = serde_json::from_str::<DaemonRequest>(r#"{"type":"ListBlackboardEntriesX"}"#)
+            .unwrap_err();
+        let message = format!("Failed to parse request: {error}")
+            .replace("ListBlackboardEntriesX", "ListBlackboardEntries");
+        let response = serde_json::json!({"type": "Error", "data": {"message": message}});
+        writer
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        (reader, writer)
+    }
+
+    fn assert_raw_parse_error(response: DaemonResponse) {
+        match response {
+            DaemonResponse::Error { message } => {
+                assert!(message.starts_with("Failed to parse request:"), "{message}")
+            }
+            other => panic!("expected the daemon's own error, received {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_daemon_that_closes_after_the_parse_error_keeps_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // Dropping both halves closes the connection before any Ping is read.
+        let server = tokio::spawn(async move { drop(refuse_as_unknown(listener).await) });
+
+        let client = DaemonClient::new(socket);
+        let response = client
+            .send(DaemonRequest::ListBlackboardEntries {
+                request: blackboard_list_request(),
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_raw_parse_error(response);
+    }
+
+    #[tokio::test]
+    async fn test_a_silent_version_probe_keeps_the_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut reader, writer) = refuse_as_unknown(listener).await;
+            // Read the Ping and never answer it.
+            let mut ping = String::new();
+            reader.read_line(&mut ping).await.unwrap();
+            let _ = done_rx.await;
+            drop(writer);
+            ping
+        });
+
+        let client = DaemonClient::new(socket);
+        let started = std::time::Instant::now();
+        let response = client
+            .send(DaemonRequest::ListBlackboardEntries {
+                request: blackboard_list_request(),
+            })
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= VERSION_PROBE_TIMEOUT, "{waited:?}");
+        assert!(waited < RESPONSE_TIMEOUT, "{waited:?}");
+        assert_raw_parse_error(response);
+        let _ = done_tx.send(());
+        assert!(server.await.unwrap().contains("Ping"));
     }
 
     #[tokio::test]
