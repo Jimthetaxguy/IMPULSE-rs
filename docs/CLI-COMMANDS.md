@@ -171,10 +171,13 @@ A client sees one view of `config.json`, whether it reads `impulse://config` or 
 
 - Only keys the file sets and Impulse knows are shown. A field Impulse never saves (the agent
   API key) and any unknown key written in by hand are left out.
-- `model_endpoints` and `blackboard` are shown as their own types write them; a section with a
-  field its type doesn't know is left out.
-- A set `conflict_webhook_url` shows as `[redacted]`, and a user name or password in any URL is
-  removed.
+- `model_endpoints` and `blackboard` are shown as their own types write them, including the
+  defaults they fill in; a section with a field its type doesn't know is left out.
+- A set `conflict_webhook_url` shows as `[redacted]`, and each `external_mcp_servers` command
+  line shows as `[redacted]`, since either can carry a token.
+- In any string, a URL keeps its scheme, host and path. A query or fragment becomes
+  `[redacted]`, and a URL with an `@` in it (a user name or password) shows as
+  `scheme://[redacted]`.
 - Numbers, strings and booleans are shown as the file writes them.
 
 A `config.json` that isn't valid configuration is not shown: the resource gets -32603, and
@@ -182,6 +185,8 @@ A `config.json` that isn't valid configuration is not shown: the resource gets -
 Impulse `config.json` as a plain file, since it would carry what the view leaves out. The
 resource is listed whenever the file is within the read roots, so a read of an invalid
 `config.json` can still fail with -32603.
+A voice peer that confirms a `bash_exec` or `python_exec` call can still read any file the command
+can, `config.json` included; only the trusted stdio peer can confirm such a call.
 Notifications, client responses and blank lines get no reply. On stdio, stdout carries only
 protocol messages. A line over 10 MB gets one error with a null id and then ends the session,
 because the rest of the line can't be skipped safely.

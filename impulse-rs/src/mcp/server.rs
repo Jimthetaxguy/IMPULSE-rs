@@ -1523,7 +1523,7 @@ mod tests {
         );
         assert_eq!(
             served["model_endpoints"]["profiles"]["local"]["base_url"],
-            "https://llm.example.com/v1"
+            "https://[redacted]"
         );
 
         let tool = rpc(

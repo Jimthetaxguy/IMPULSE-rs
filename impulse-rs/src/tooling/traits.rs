@@ -411,13 +411,20 @@ impl ToolContext {
         ) {
             return false;
         }
-        if resolved.file_name() != Some(std::ffi::OsStr::new("config.json")) {
+        // Names are compared without case, as for the operator-capability
+        // file, because macOS paths usually ignore case.
+        let named = |path: &std::path::Path, name: &str| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        };
+        if !named(resolved, "config.json") {
             return false;
         }
         let Some(parent) = resolved.parent() else {
             return false;
         };
-        parent.file_name() == Some(std::ffi::OsStr::new(".impulse"))
+        named(parent, ".impulse")
             || parent == secure_resolve(&self.impulse_dir)
             || parent == secure_resolve(&self.project_impulse_dir)
     }
@@ -495,6 +502,8 @@ mod tests {
         std::fs::write(&config, "{}").unwrap();
         let other = root.path().join("config.json");
         std::fs::write(&other, "{}").unwrap();
+        let upper = impulse_dir.join("CONFIG.JSON");
+        std::fs::write(&upper, "{}").unwrap();
 
         for origin in [ExecutionOrigin::Mcp, ExecutionOrigin::Voice] {
             let mut ctx = ToolContext::for_origin(impulse_dir.clone(), origin);
@@ -505,6 +514,7 @@ mod tests {
                 !ctx.is_path_allowed(&impulse_dir.join("sub/../config.json"), false),
                 "{origin:?}"
             );
+            assert!(!ctx.is_path_allowed(&upper, false), "{origin:?}");
             assert!(ctx.is_path_in_roots(&config, false), "{origin:?}");
             assert!(ctx.is_path_allowed(&other, false), "{origin:?}");
             assert!(ctx.is_path_allowed(&config, true), "{origin:?}");

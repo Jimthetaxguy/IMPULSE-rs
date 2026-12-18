@@ -13,7 +13,12 @@
 //!   parse is left out.
 //! - `conflict_webhook_url` usually carries its secret in the URL itself
 //!   (a Slack or Discord webhook), so only whether it is set is shown.
-//! - A user name or password written into any URL is removed.
+//! - `external_mcp_servers` are command lines, which can carry a token as an
+//!   argument, so only how many there are is shown.
+//! - In any string, each `scheme://` URL keeps its scheme, host and path:
+//!   a query or fragment is replaced by `[redacted]`, and a URL holding an
+//!   `@` anywhere (a user name or password, or one that can't be told apart
+//!   from one) is redacted after its scheme.
 //!
 //! A top-level value that is a number, string, boolean or list of those is
 //! served as the file writes it, so `0.6` stays `0.6`; an object or a list
@@ -64,6 +69,15 @@ pub fn shareable_config(raw: &str) -> Option<Map<String, Value>> {
                 Value::Null => Value::Null,
                 _ => Value::String(REDACTED.to_string()),
             },
+            "external_mcp_servers" => match typed {
+                Value::Array(servers) => Value::Array(
+                    servers
+                        .iter()
+                        .map(|_| Value::String(REDACTED.to_string()))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
             _ if is_plain(&value) => value,
             _ => typed.clone(),
         };
@@ -99,19 +113,32 @@ fn without_url_credentials(value: Value) -> Value {
     }
 }
 
-/// `text` with the `user:password@` part of a `scheme://` URL removed. The
-/// rest of the string is kept byte for byte, so a URL isn't normalized.
+/// `text` with what a URL may carry as a secret removed: for each
+/// `scheme://` in it, the URL (up to the next whitespace) keeps its scheme,
+/// host and path, a query or fragment becomes `[redacted]`, and a URL with an
+/// `@` anywhere becomes `scheme://[redacted]`. The rest of the string is kept
+/// byte for byte, so a URL isn't otherwise normalized.
 fn strip_userinfo(text: &str) -> String {
-    let Some(scheme_end) = text.find("://") else {
-        return text.to_string();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &text[authority_start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..authority_len].rfind('@') {
-        Some(at) => format!("{}{}", &text[..authority_start], &rest[at + 1..]),
-        None => text.to_string(),
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let after = scheme_end + 3;
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let url_len = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let url = &tail[..url_len];
+        if url.contains('@') {
+            out.push_str(REDACTED);
+        } else if let Some(cut) = url.find(['?', '#']) {
+            out.push_str(&url[..=cut]);
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(url);
+        }
+        rest = &tail[url_len..];
     }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -157,7 +184,7 @@ mod tests {
             }
         }));
         let profile = &view["model_endpoints"]["profiles"]["local"];
-        assert_eq!(profile["base_url"], "https://llm.example.com/v1");
+        assert_eq!(profile["base_url"], "https://[redacted]");
         assert_eq!(profile["auth"]["env"], "LLM_KEY");
         assert!(!view.to_string().contains("hunter2"));
     }
@@ -190,15 +217,44 @@ mod tests {
     #[test]
     fn credentials_are_removed_from_any_url() {
         let view = shown(json!({ "retrieval_ollama_url": "http://me:pw@localhost:11434" }));
+        assert_eq!(view, json!({ "retrieval_ollama_url": "http://[redacted]" }));
+        let view = shown(json!({ "retrieval_ollama_url": "http://localhost:11434/?api_key=sk-q" }));
         assert_eq!(
             view,
-            json!({ "retrieval_ollama_url": "http://localhost:11434" })
+            json!({ "retrieval_ollama_url": "http://localhost:11434/?[redacted]" })
         );
-        assert_eq!(strip_userinfo("http://a@b/c@d"), "http://b/c@d");
-        assert_eq!(strip_userinfo("no url here"), "no url here");
+        assert_eq!(strip_userinfo("http://u:pa/ss-x@h:1"), "http://[redacted]");
+        assert_eq!(strip_userinfo("http://h/p#frag"), "http://h/p#[redacted]");
         assert_eq!(
-            strip_userinfo("http://host:1/x?y=@z"),
-            "http://host:1/x?y=@z"
+            strip_userinfo("see https://a.example/x then https://u:pw@b.example ok"),
+            "see https://a.example/x then https://[redacted] ok"
+        );
+        assert_eq!(strip_userinfo("no url here"), "no url here");
+        assert_eq!(strip_userinfo("ünï://é@ü/ö"), "ünï://[redacted]");
+    }
+
+    #[test]
+    fn mcp_server_command_lines_show_only_their_count() {
+        let view = shown(json!({ "external_mcp_servers": ["npx srv --token sk-cmd", "other"] }));
+        assert_eq!(
+            view,
+            json!({ "external_mcp_servers": [REDACTED, REDACTED] })
+        );
+    }
+
+    #[test]
+    fn a_query_in_an_endpoint_url_is_redacted() {
+        let view = shown(json!({
+            "model_endpoints": { "profiles": { "p": {
+                "protocol": "openai_chat",
+                "base_url": "https://h.example/v1?key=sk-query",
+                "auth": { "kind": "none" },
+                "model": "m",
+            } } }
+        }));
+        assert_eq!(
+            view["model_endpoints"]["profiles"]["p"]["base_url"],
+            "https://h.example/v1?[redacted]"
         );
     }
 
