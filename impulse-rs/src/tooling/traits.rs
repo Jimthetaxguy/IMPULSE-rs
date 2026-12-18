@@ -390,6 +390,49 @@ impl ToolContext {
     /// A daemon's operator-capability file is never allowed, even with no
     /// roots configured; see [`is_operator_capability_file`].
     pub fn is_path_allowed(&self, path: &std::path::Path, write: bool) -> bool {
+        if !write && self.is_raw_config_for_remote_caller(&secure_resolve(path)) {
+            return false;
+        }
+        self.is_path_in_roots(path, write)
+    }
+
+    /// Whether `resolved` is an Impulse `config.json` that this context's
+    /// caller may only see through [`crate::state::config_view`]. An MCP or
+    /// voice client gets configuration from `config_get` or the MCP
+    /// `impulse://config` resource, which leave out what the file may hold
+    /// besides configuration, such as a hand-written API key. Read as a
+    /// plain file it would carry all of that, so for these callers a read
+    /// tool refuses it. Callers on this machine (the CLI, the daemon's own
+    /// agents) keep reading it as before.
+    fn is_raw_config_for_remote_caller(&self, resolved: &std::path::Path) -> bool {
+        if !matches!(
+            self.execution_origin,
+            ExecutionOrigin::Mcp | ExecutionOrigin::Voice
+        ) {
+            return false;
+        }
+        // Names are compared without case, as for the operator-capability
+        // file, because macOS paths usually ignore case.
+        let named = |path: &std::path::Path, name: &str| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        };
+        if !named(resolved, "config.json") {
+            return false;
+        }
+        let Some(parent) = resolved.parent() else {
+            return false;
+        };
+        named(parent, ".impulse")
+            || parent == secure_resolve(&self.impulse_dir)
+            || parent == secure_resolve(&self.project_impulse_dir)
+    }
+
+    /// [`Self::is_path_allowed`] without its refusal of a raw `config.json`
+    /// for remote callers: only the roots and the operator-capability file
+    /// count. For the readers that serve that file's shareable view.
+    pub(crate) fn is_path_in_roots(&self, path: &std::path::Path, write: bool) -> bool {
         // Resolve to a traversal-free path. The previous implementation fell
         // back to the RAW path when canonicalize failed (the common case for a
         // not-yet-created write target), which let `<root>/../../etc/x` slip
@@ -446,6 +489,42 @@ pub trait DynamicTool: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remote caller (MCP, voice) can't read an Impulse config.json as a
+    /// plain file; it gets the shareable view from `config_get` instead. A
+    /// caller on this machine reads it as before, and writes are untouched.
+    #[test]
+    fn remote_callers_cannot_read_a_raw_impulse_config() {
+        let root = tempfile::tempdir().unwrap();
+        let impulse_dir = root.path().join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        let config = impulse_dir.join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        let other = root.path().join("config.json");
+        std::fs::write(&other, "{}").unwrap();
+        let upper = impulse_dir.join("CONFIG.JSON");
+        std::fs::write(&upper, "{}").unwrap();
+
+        for origin in [ExecutionOrigin::Mcp, ExecutionOrigin::Voice] {
+            let mut ctx = ToolContext::for_origin(impulse_dir.clone(), origin);
+            ctx.allowed_read_roots = vec![root.path().to_path_buf()];
+            ctx.allowed_write_roots = vec![root.path().to_path_buf()];
+            assert!(!ctx.is_path_allowed(&config, false), "{origin:?}");
+            assert!(
+                !ctx.is_path_allowed(&impulse_dir.join("sub/../config.json"), false),
+                "{origin:?}"
+            );
+            assert!(!ctx.is_path_allowed(&upper, false), "{origin:?}");
+            assert!(ctx.is_path_in_roots(&config, false), "{origin:?}");
+            assert!(ctx.is_path_allowed(&other, false), "{origin:?}");
+            assert!(ctx.is_path_allowed(&config, true), "{origin:?}");
+        }
+        for origin in [ExecutionOrigin::Cli, ExecutionOrigin::Daemon] {
+            let mut ctx = ToolContext::for_origin(impulse_dir.clone(), origin);
+            ctx.allowed_read_roots = vec![root.path().to_path_buf()];
+            assert!(ctx.is_path_allowed(&config, false), "{origin:?}");
+        }
+    }
 
     #[test]
     fn test_tool_result_text() {

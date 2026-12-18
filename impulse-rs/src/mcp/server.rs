@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 
 use super::protocol::{self, Era, Incoming, RpcError, RpcRequest};
 use crate::daemon::{read_bounded_line, BoundedLine, MAX_REQUEST_SIZE};
-use crate::tooling::{ToolContext, ToolError, ToolRegistry};
+use crate::tooling::{Capability, ToolContext, ToolError, ToolRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {
@@ -365,6 +365,37 @@ impl McpServer {
 }
 
 impl McpServer {
+    /// Whether this server's tool permissions let a client read `path`.
+    ///
+    /// Resources are files, so they follow the rule a file-reading tool
+    /// follows under the same context: the `filesystem_read` capability and
+    /// the configured read roots (`tool_execution.allowed_read_roots`).
+    /// Before, `resources/list` and `resources/read` checked neither, so a
+    /// client could read these files even where every file-reading tool was
+    /// refused.
+    /// The path to read for a resource file, when this server's file-read
+    /// permissions allow it. The path is resolved once (symlinks and `..`)
+    /// and that same path is both checked and read, so a symlink swapped in
+    /// between the two can't redirect the read. `config.json` is checked
+    /// against the roots only, because what is served from it is its
+    /// shareable view, not the file.
+    fn readable_resource_path(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        if !self
+            .ctx
+            .allowed_capabilities
+            .contains(&Capability::FileSystemRead)
+        {
+            return None;
+        }
+        let resolved = crate::tooling::secure_resolve(path);
+        let allowed = if path.file_name() == Some(std::ffi::OsStr::new("config.json")) {
+            self.ctx.is_path_in_roots(&resolved, false)
+        } else {
+            self.ctx.is_path_allowed(&resolved, false)
+        };
+        allowed.then_some(resolved)
+    }
+
     /// List available Impulse resources for MCP clients.
     fn list_resources(&self) -> serde_json::Value {
         let base = &self.ctx.impulse_dir;
@@ -400,7 +431,7 @@ impl McpServer {
 
         for (uri, filename, desc, mime) in &resource_defs {
             let path = base.join(filename);
-            if path.exists() {
+            if path.exists() && self.readable_resource_path(&path).is_some() {
                 resources.push(serde_json::json!({
                     "uri": uri,
                     "name": filename,
@@ -425,9 +456,16 @@ impl McpServer {
             _ => return Err(ResourceError::UnknownUri),
         };
 
-        let path = base.join(filename);
+        let Some(path) = self.readable_resource_path(&base.join(filename)) else {
+            return Err(ResourceError::NotPermitted);
+        };
         match std::fs::read_to_string(&path) {
             Ok(content) => {
+                let content = if filename == "config.json" {
+                    effective_config_text(&content).ok_or(ResourceError::InvalidConfig)?
+                } else {
+                    content
+                };
                 let (content, mime) = resource_body(filename, content);
                 Ok(serde_json::json!({
                     "contents": [{
@@ -447,6 +485,11 @@ impl McpServer {
 enum ResourceError {
     /// The URI names no Impulse resource.
     UnknownUri,
+    /// This server's permissions don't let a client read the resource.
+    NotPermitted,
+    /// `config.json` isn't valid configuration, so it is not served: only
+    /// the fields `Config` writes to disk are, never the file as it stands.
+    InvalidConfig,
     /// The resource's file could not be read.
     Unreadable {
         filename: &'static str,
@@ -464,6 +507,16 @@ impl ResourceError {
             Self::UnknownUri => RpcError {
                 data,
                 ..RpcError::invalid_params(format!("Unknown resource URI: {uri}"))
+            },
+            // Not listed either, so like a missing resource it is -32602; the
+            // message says why, so an operator can tell it from a typo.
+            Self::NotPermitted => RpcError {
+                data,
+                ..RpcError::invalid_params(not_permitted_message(uri))
+            },
+            Self::InvalidConfig => RpcError {
+                data,
+                ..RpcError::new(protocol::INTERNAL_ERROR, INVALID_CONFIG_MESSAGE)
             },
             Self::Unreadable { error, .. } if error.kind() == std::io::ErrorKind::NotFound => {
                 RpcError {
@@ -485,12 +538,27 @@ impl ResourceError {
                 protocol::INVALID_PARAMS,
                 format!("Unknown resource URI: {uri}"),
             ),
+            Self::NotPermitted => (protocol::INVALID_PARAMS, not_permitted_message(uri)),
+            Self::InvalidConfig => (protocol::INTERNAL_ERROR, INVALID_CONFIG_MESSAGE.into()),
             Self::Unreadable { filename, error } => (
                 protocol::INTERNAL_ERROR,
                 format!("Failed to read {filename}: {error}"),
             ),
         }
     }
+}
+
+fn not_permitted_message(uri: &str) -> String {
+    format!("Resource {uri} is outside this server's read permissions")
+}
+
+const INVALID_CONFIG_MESSAGE: &str =
+    "config.json is not valid Impulse configuration, so it is not served";
+
+/// `config.json` as [`crate::state::config_view::shareable_config`] shows it,
+/// pretty-printed. `None` when the file isn't valid configuration.
+fn effective_config_text(raw: &str) -> Option<String> {
+    serde_json::to_string_pretty(&crate::state::config_view::shareable_config(raw)?).ok()
 }
 
 /// The text and MIME type a resource file is served as. `add-decision` and
@@ -1290,6 +1358,230 @@ mod tests {
         )
         .await;
         assert_eq!(no_uri["error"]["code"], protocol::INVALID_PARAMS);
+    }
+
+    /// A server with the context `mcp serve` builds for `<root>/.impulse`.
+    fn served_project(root: &std::path::Path, config: &crate::state::Config) -> McpServer {
+        let impulse_dir = root.join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        McpServer::new(
+            Arc::new(ToolRegistry::with_defaults()),
+            crate::handlers::build_remote_tool_context(
+                &impulse_dir,
+                config,
+                ExecutionOrigin::Mcp,
+                None,
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_served_config_leaves_out_what_config_never_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let server = served_project(root.path(), &crate::state::Config::default());
+        std::fs::write(
+            root.path().join(".impulse/config.json"),
+            r#"{"log_level":"debug","impulse_agent_api_key":"sk-not-real-123","hand_written":"x"}"#,
+        )
+        .unwrap();
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+        let served: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(served, serde_json::json!({"log_level": "debug"}), "{text}");
+        assert!(!text.contains("sk-not-real-123"));
+
+        std::fs::write(
+            root.path().join(".impulse/config.json"),
+            r#"{"impulse_agent_api_key":"sk-not-real-123","log_level":7}"#,
+        )
+        .unwrap();
+        let invalid = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        assert_eq!(invalid["error"]["code"], protocol::INTERNAL_ERROR);
+        assert!(
+            !invalid.to_string().contains("sk-not-real-123"),
+            "{invalid}"
+        );
+        let bare = server
+            .process_request(r#"{"method":"resources/read","params":{"uri":"impulse://config"}}"#)
+            .await;
+        assert!(!bare.to_string().contains("sk-not-real-123"), "{bare}");
+    }
+
+    #[tokio::test]
+    async fn resources_follow_the_servers_file_read_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        // With the default read roots (the project and its .impulse) the
+        // files are listed and readable, as before.
+        let server = served_project(root.path(), &crate::state::Config::default());
+        std::fs::write(root.path().join(".impulse/GENOME.md"), "# Decisions").unwrap();
+        let list = server
+            .process_request(r#"{"method":"resources/list"}"#)
+            .await;
+        assert_eq!(list["resources"][0]["uri"], "impulse://genome");
+
+        // Read roots that leave out .impulse hide the files from clients,
+        // as they do from every file-reading tool.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let config = crate::state::Config {
+            tool_execution_allowed_read_roots: vec![elsewhere.path().display().to_string()],
+            ..crate::state::Config::default()
+        };
+        let server = served_project(root.path(), &config);
+        let list = server
+            .process_request(r#"{"method":"resources/list"}"#)
+            .await;
+        assert_eq!(list["resources"], serde_json::json!([]));
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://genome"}}"#,
+        )
+        .await;
+        assert_eq!(read["error"]["code"], protocol::INVALID_PARAMS);
+        assert_eq!(read["error"]["data"]["uri"], "impulse://genome");
+        assert!(read["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside this server's read permissions"));
+        let bare = server
+            .process_request(r#"{"method":"resources/read","params":{"uri":"impulse://genome"}}"#)
+            .await;
+        assert_eq!(bare["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(bare.get("contents").is_none());
+
+        // So does a context without the filesystem_read capability.
+        let mut server = served_project(root.path(), &crate::state::Config::default());
+        server
+            .ctx
+            .allowed_capabilities
+            .remove(&Capability::FileSystemRead);
+        let list = server
+            .process_request(r#"{"method":"resources/list"}"#)
+            .await;
+        assert_eq!(list["resources"], serde_json::json!([]));
+        let bare = server
+            .process_request(r#"{"method":"resources/read","params":{"uri":"impulse://genome"}}"#)
+            .await;
+        assert_eq!(bare["error"]["code"], protocol::INVALID_PARAMS);
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"impulse://genome"}}"#,
+        )
+        .await;
+        assert_eq!(read["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(read.get("result").is_none(), "{read}");
+    }
+
+    /// A client sees one view of the configuration, whichever way it asks:
+    /// the resource and `config_get` agree, and `file_read` won't hand over
+    /// the file itself, which would carry what the view leaves out.
+    #[tokio::test]
+    async fn a_client_gets_one_view_of_config_and_never_the_raw_file() {
+        let root = tempfile::tempdir().unwrap();
+        let server = served_project(root.path(), &crate::state::Config::default());
+        let config_path = root.path().join(".impulse/config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "log_level": "debug",
+                "context_injection_min_score": 0.6,
+                "impulse_agent_api_key": "sk-not-real-123",
+                "conflict_webhook_url": "https://hooks.example.com/T0/B0/hook-secret",
+                "model_endpoints": {
+                    "profiles": {
+                        "local": {
+                            "protocol": "openai_chat",
+                            "base_url": "https://me:pw-secret@llm.example.com/v1",
+                            "auth": { "kind": "bearer_env", "env": "LLM_KEY" },
+                            "model": "m"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let secrets = ["sk-not-real-123", "hook-secret", "pw-secret"];
+
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+        let served: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            served["context_injection_min_score"],
+            serde_json::json!(0.6)
+        );
+        assert_eq!(
+            served["model_endpoints"]["profiles"]["local"]["base_url"],
+            "https://[redacted]"
+        );
+
+        let tool = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"config_get","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(tool["result"]["isError"], false, "{tool}");
+        assert_eq!(tool["result"]["structuredContent"]["config"], served);
+
+        let key = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"config_get","arguments":{"key":"impulse_agent_api_key"}}}"#,
+        )
+        .await;
+        assert_eq!(key["result"]["structuredContent"]["found"], false, "{key}");
+
+        let raw = rpc(
+            &server,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "file_read", "arguments": {"path": config_path}}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(raw["result"]["isError"], true, "{raw}");
+
+        for reply in [&read, &tool, &key, &raw] {
+            for secret in secrets {
+                assert!(!reply.to_string().contains(secret), "{secret} in {reply}");
+            }
+        }
+    }
+
+    /// A config.json that is a symlink out of the read roots is neither
+    /// listed nor read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_config_symlinked_outside_the_roots_is_not_served() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("config.json");
+        std::fs::write(&target, r#"{"log_level":"outside-value"}"#).unwrap();
+        let server = served_project(root.path(), &crate::state::Config::default());
+        std::os::unix::fs::symlink(&target, root.path().join(".impulse/config.json")).unwrap();
+
+        let list = server
+            .process_request(r#"{"method":"resources/list"}"#)
+            .await;
+        assert_eq!(list["resources"], serde_json::json!([]), "{list}");
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        assert_eq!(read["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(!read.to_string().contains("outside-value"));
     }
 
     #[tokio::test]
