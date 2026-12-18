@@ -159,6 +159,14 @@ the MCP execution origin, so capabilities stay deny-by-default. An unknown tool 
 call (no name, `arguments` that is not an object) is a -32602 protocol error; a denied tool, a
 failing tool or invalid argument values come back as a result with `isError: true`. A resource
 whose file doesn't exist yet is -32602, as MCP asks for a resource that does not exist.
+Resources follow the same file-read rule as tools: they are listed and readable only when the
+server has the `filesystem_read` capability and the file sits under
+`tool_execution.allowed_read_roots` (by default the project and its `.impulse`). Otherwise they
+are left out of the list and a read gets -32602 saying they are outside the server's read
+permissions. `impulse://config` serves only the keys the file sets that Impulse would save,
+with the values it parsed, so a field that is never saved (the agent API key) or an unknown key
+written in by hand is not served. A `config.json` that isn't valid configuration gets -32603 and
+is not served.
 Notifications, client responses and blank lines get no reply. On stdio, stdout carries only
 protocol messages. A line over 10 MB gets one error with a null id and then ends the session,
 because the rest of the line can't be skipped safely.
