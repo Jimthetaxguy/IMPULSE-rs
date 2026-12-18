@@ -4,8 +4,9 @@ use anyhow::Result;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+use super::protocol::{self, Era, Incoming, RpcError, RpcRequest};
 use crate::daemon::{read_bounded_line, BoundedLine, MAX_REQUEST_SIZE};
-use crate::tooling::{ToolContext, ToolRegistry};
+use crate::tooling::{ToolContext, ToolError, ToolRegistry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {
@@ -49,12 +50,7 @@ impl McpServer {
             let line = match read_bounded_line(&mut reader, MAX_REQUEST_SIZE).await? {
                 BoundedLine::Eof => break,
                 BoundedLine::TooLarge => {
-                    let response = serde_json::json!({
-                        "error": {
-                            "code": -32600,
-                            "message": format!("Request too large (max {} bytes)", MAX_REQUEST_SIZE)
-                        }
-                    });
+                    let response = too_large_response();
                     writer
                         .write_all(serde_json::to_string(&response)?.as_bytes())
                         .await?;
@@ -68,7 +64,11 @@ impl McpServer {
                 }
                 BoundedLine::Line(line) => line,
             };
-            let response = self.process_request(&line).await;
+            // A notification gets no reply, and nothing else may be written to
+            // stdout: the MCP stdio transport reserves it for protocol messages.
+            let Some(response) = self.handle_line(&line).await else {
+                continue;
+            };
             writer
                 .write_all(serde_json::to_string(&response)?.as_bytes())
                 .await?;
@@ -114,12 +114,7 @@ impl McpServer {
                     let line = match read_bounded_line(&mut reader, MAX_REQUEST_SIZE).await {
                         Ok(BoundedLine::Eof) => break,
                         Ok(BoundedLine::TooLarge) => {
-                            let response = serde_json::json!({
-                                "error": {
-                                    "code": -32600,
-                                    "message": format!("Request too large (max {} bytes)", MAX_REQUEST_SIZE)
-                                }
-                            });
+                            let response = too_large_response();
                             let _ = writer
                                 .write_all(
                                     serde_json::to_string(&response)
@@ -134,17 +129,20 @@ impl McpServer {
                         Err(_) => break,
                     };
 
-                    let response = server.process_request(&line).await;
+                    let Some(response) = server.handle_line(&line).await else {
+                        continue;
+                    };
                     if writer
                         .write_all(
                             serde_json::to_string(&response)
                                 .unwrap_or_else(|_| {
-                                    serde_json::json!({
-                                        "error": {
-                                            "code": -32603,
-                                            "message": "failed to serialize response"
-                                        }
-                                    })
+                                    protocol::error_response(
+                                        response.get("id").cloned().unwrap_or_default(),
+                                        &RpcError::new(
+                                            protocol::INTERNAL_ERROR,
+                                            "failed to serialize response",
+                                        ),
+                                    )
                                     .to_string()
                                 })
                                 .as_bytes(),
@@ -162,16 +160,137 @@ impl McpServer {
         }
     }
 
-    pub async fn process_request(&self, request_str: &str) -> serde_json::Value {
-        let request: serde_json::Value = match serde_json::from_str(request_str) {
-            Ok(value) => value,
-            Err(err) => {
-                return serde_json::json!({
-                    "error": {"code": -32700, "message": format!("Parse error: {}", err)}
-                });
+    /// Answer one input line. `None` means the line was a JSON-RPC
+    /// notification, which gets no reply.
+    ///
+    /// A line with `"jsonrpc": "2.0"` is served as MCP (see
+    /// [`protocol`] for the two protocol eras). A line without it is the
+    /// older Impulse JSON-line shape and is answered by
+    /// [`Self::process_request`].
+    pub async fn handle_line(&self, line: &str) -> Option<serde_json::Value> {
+        match protocol::parse_line(line) {
+            Incoming::Bare(request) => Some(self.process_bare(&request).await),
+            Incoming::Notification => None,
+            Incoming::Reject(response) => Some(response),
+            Incoming::Request(request) => {
+                let id = request.id.clone();
+                Some(match self.dispatch(request).await {
+                    Ok(result) => protocol::result_response(id, result),
+                    Err(error) => protocol::error_response(id, &error),
+                })
+            }
+        }
+    }
+
+    /// Answer one JSON-RPC request.
+    async fn dispatch(&self, request: RpcRequest) -> Result<serde_json::Value, RpcError> {
+        let modern = matches!(request.era, Era::Modern(_));
+        let params = &request.params;
+        let (result, cacheable) = match request.method.as_str() {
+            "initialize" => (self.initialize(params), false),
+            // `ping` was removed in 2026-07-28 but is part of every
+            // handshake-era revision.
+            "ping" if !modern => (serde_json::json!({}), false),
+            "server/discover" => (self.discover(), true),
+            "tools/list" => (self.mcp_tools(), true),
+            "tools/call" => (self.mcp_call(params).await?, false),
+            "resources/list" => (self.list_resources(), true),
+            "resources/read" => (self.read_resource(resource_uri(params)?)?, true),
+            other => {
+                return Err(RpcError::new(
+                    protocol::METHOD_NOT_FOUND,
+                    format!("Method not found: {other}"),
+                ))
             }
         };
+        Ok(if modern {
+            protocol::decorate_modern(result, cacheable)
+        } else {
+            result
+        })
+    }
 
+    fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({ "tools": {}, "resources": {} })
+    }
+
+    /// The handshake-era `initialize` result. A modern-only client never
+    /// sends `initialize`; a dual-era client that does gets legacy semantics.
+    fn initialize(&self, params: &serde_json::Value) -> serde_json::Value {
+        let requested = params.get("protocolVersion").and_then(|v| v.as_str());
+        serde_json::json!({
+            "protocolVersion": protocol::negotiate_legacy(requested),
+            "capabilities": self.capabilities(),
+            "serverInfo": protocol::server_info(),
+        })
+    }
+
+    fn discover(&self) -> serde_json::Value {
+        serde_json::json!({
+            "supportedVersions": protocol::supported_versions(),
+            "capabilities": self.capabilities(),
+        })
+    }
+
+    /// `tools/list` in MCP's shape: `inputSchema`, with Impulse's own
+    /// capability and source labels under `_meta`. The registry already
+    /// returns tools sorted by name, which the 2026-07-28 revision asks for.
+    fn mcp_tools(&self) -> serde_json::Value {
+        let tools: Vec<_> = self
+            .registry
+            .schema_json()
+            .into_iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "inputSchema": tool["input_schema"],
+                    "_meta": {
+                        "dev.impulse/capabilities": tool["capabilities"],
+                        "dev.impulse/source": tool["source"],
+                    },
+                })
+            })
+            .collect();
+        serde_json::json!({ "tools": tools })
+    }
+
+    /// `tools/call`. An unknown tool or malformed arguments are protocol
+    /// errors; a tool that runs and fails is a result with `isError`, so the
+    /// model sees why.
+    async fn mcp_call(&self, params: &serde_json::Value) -> Result<serde_json::Value, RpcError> {
+        let name = params
+            .get("name")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| RpcError::invalid_params("tools/call needs a string name"))?;
+        let arguments = match params.get("arguments") {
+            None => serde_json::json!({}),
+            Some(arguments @ serde_json::Value::Object(_)) => arguments.clone(),
+            Some(_) => return Err(RpcError::invalid_params("arguments must be an object")),
+        };
+        match self.registry.execute(name, arguments, &self.ctx).await {
+            Ok(result) => Ok(mcp_tool_result(result.output)),
+            Err(ToolError::NotFound(_)) => {
+                Err(RpcError::invalid_params(format!("Unknown tool: {name}")))
+            }
+            Err(err) => Ok(serde_json::json!({
+                "content": [{"type": "text", "text": format!("Error: {err}")}],
+                "isError": true
+            })),
+        }
+    }
+
+    /// Answer a request in the older Impulse JSON-line shape.
+    pub async fn process_request(&self, request_str: &str) -> serde_json::Value {
+        match serde_json::from_str::<serde_json::Value>(request_str) {
+            Ok(request) => self.process_bare(&request).await,
+            Err(err) => serde_json::json!({
+                "error": {"code": -32700, "message": format!("Parse error: {}", err)}
+            }),
+        }
+    }
+
+    async fn process_bare(&self, request: &serde_json::Value) -> serde_json::Value {
         let method = request
             .get("method")
             .and_then(|value| value.as_str())
@@ -196,7 +315,7 @@ impl McpServer {
                 serde_json::json!({ "tools": tools })
             }
             "tools/call" => {
-                let params = request.get("params").unwrap_or(&request);
+                let params = request.get("params").unwrap_or(request);
                 let name = params
                     .get("name")
                     .and_then(|value| value.as_str())
@@ -216,9 +335,10 @@ impl McpServer {
             }
             "resources/list" => self.list_resources(),
             "resources/read" => {
-                let params = request.get("params").unwrap_or(&request);
+                let params = request.get("params").unwrap_or(request);
                 let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
                 self.read_resource(uri)
+                    .unwrap_or_else(|error| serde_json::json!({ "error": {"code": error.code, "message": error.message} }))
             }
             _ => serde_json::json!({
                 "error": {"code": -32601, "message": "Method not found"}
@@ -277,7 +397,7 @@ impl McpServer {
     }
 
     /// Read an Impulse resource by URI.
-    fn read_resource(&self, uri: &str) -> serde_json::Value {
+    fn read_resource(&self, uri: &str) -> Result<serde_json::Value, RpcError> {
         let base = &self.ctx.impulse_dir;
 
         let filename = match uri {
@@ -286,9 +406,10 @@ impl McpServer {
             "impulse://live-state" => "LIVE_STATE.json",
             "impulse://config" => "config.json",
             _ => {
-                return serde_json::json!({
-                    "error": {"code": -32602, "message": format!("Unknown resource URI: {}", uri)}
-                });
+                return Err(RpcError::invalid_params(format!(
+                    "Unknown resource URI: {}",
+                    uri
+                )));
             }
         };
 
@@ -296,17 +417,18 @@ impl McpServer {
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 let (content, mime) = resource_body(filename, content);
-                serde_json::json!({
+                Ok(serde_json::json!({
                     "contents": [{
                         "uri": uri,
                         "mimeType": mime,
                         "text": content,
                     }]
-                })
+                }))
             }
-            Err(e) => serde_json::json!({
-                "error": {"code": -32603, "message": format!("Failed to read {}: {}", filename, e)}
-            }),
+            Err(e) => Err(RpcError::new(
+                protocol::INTERNAL_ERROR,
+                format!("Failed to read {}: {}", filename, e),
+            )),
         }
     }
 }
@@ -332,6 +454,45 @@ fn resource_body(filename: &str, content: String) -> (String, &'static str) {
         "application/json"
     };
     (content, mime)
+}
+
+fn too_large_response() -> serde_json::Value {
+    protocol::error_response(
+        serde_json::Value::Null,
+        &RpcError::new(
+            protocol::INVALID_REQUEST,
+            format!("Request too large (max {} bytes)", MAX_REQUEST_SIZE),
+        ),
+    )
+}
+
+fn resource_uri(params: &serde_json::Value) -> Result<&str, RpcError> {
+    params
+        .get("uri")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| RpcError::invalid_params("resources/read needs a string uri"))
+}
+
+/// A tool's output as MCP content. MCP has no `json` content type, so
+/// structured output is sent as JSON text, and also as `structuredContent`
+/// when it is an object (the form every supported revision accepts).
+fn mcp_tool_result(output: serde_json::Value) -> serde_json::Value {
+    match output {
+        serde_json::Value::String(text) => {
+            serde_json::json!({ "content": [{"type": "text", "text": text}], "isError": false })
+        }
+        other => {
+            let text = serde_json::to_string(&other).unwrap_or_default();
+            let mut result = serde_json::json!({
+                "content": [{"type": "text", "text": text}],
+                "isError": false,
+            });
+            if other.is_object() {
+                result["structuredContent"] = other;
+            }
+            result
+        }
+    }
 }
 
 fn render_tool_result(output: serde_json::Value) -> serde_json::Value {
@@ -765,5 +926,311 @@ mod tests {
             .process_request(r#"{"method":"resources/list"}"#)
             .await;
         assert_eq!(response["resources"].as_array().unwrap().len(), 0);
+    }
+
+    // ── JSON-RPC / MCP protocol ──────────────────────────────────────────
+
+    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#;
+
+    fn probe_server() -> (McpServer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let write_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Box::new(AdmissionProbe {
+                id: "read_probe",
+                capability: Capability::FileSystemRead,
+                calls: read_calls.clone(),
+            }))
+            .unwrap();
+        registry
+            .register(Box::new(AdmissionProbe {
+                id: "write_probe",
+                capability: Capability::FileSystemWrite,
+                calls: write_calls.clone(),
+            }))
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let context = crate::handlers::build_remote_tool_context(
+            temp.path(),
+            &crate::state::Config::default(),
+            ExecutionOrigin::Mcp,
+            None,
+        );
+        (
+            McpServer::new(Arc::new(registry), context),
+            read_calls,
+            write_calls,
+        )
+    }
+
+    async fn rpc(server: &McpServer, line: &str) -> serde_json::Value {
+        server
+            .handle_line(line)
+            .await
+            .unwrap_or_else(|| panic!("expected a reply to {line}"))
+    }
+
+    #[tokio::test]
+    async fn legacy_client_handshake_then_tools() {
+        let server = test_server();
+        let init = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        )
+        .await;
+        assert_eq!(init["jsonrpc"], "2.0");
+        assert_eq!(init["id"], 0);
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(init["result"]["serverInfo"]["name"], "impulse");
+        assert!(init["result"]["capabilities"]["tools"].is_object());
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+
+        assert!(server
+            .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await
+            .is_none());
+
+        let ping = rpc(&server, r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).await;
+        assert_eq!(
+            ping,
+            serde_json::json!({"jsonrpc":"2.0","id":"p","result":{}})
+        );
+
+        let list = rpc(&server, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+            assert!(tool.get("input_schema").is_none(), "{tool}");
+            assert!(
+                tool["_meta"]["dev.impulse/capabilities"].is_array(),
+                "{tool}"
+            );
+        }
+        let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "tools/list must be in a deterministic order");
+        // Legacy results don't carry the 2026-07-28 fields.
+        assert!(list["result"].get("resultType").is_none());
+
+        let call = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"system_info","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(call["id"], 2);
+        assert_eq!(call["result"]["isError"], false);
+        let content = call["result"]["content"].as_array().unwrap();
+        assert!(!content.is_empty());
+        for item in content {
+            assert_eq!(item["type"], "text", "MCP has no json content type: {item}");
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_with_an_unknown_revision_offers_the_newest_legacy_one() {
+        let init = rpc(
+            &test_server(),
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+        )
+        .await;
+        assert_eq!(
+            init["result"]["protocolVersion"],
+            protocol::LEGACY_VERSIONS[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn modern_client_discovers_and_calls_without_a_handshake() {
+        let server = test_server();
+        let discover = rpc(
+            &server,
+            &format!(r#"{{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{{{MODERN_META}}}}}"#),
+        )
+        .await;
+        let result = &discover["result"];
+        assert_eq!(discover["id"], "d");
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["supportedVersions"],
+            serde_json::json!(protocol::supported_versions())
+        );
+        assert!(result["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("2026-07-28")));
+        assert!(result["capabilities"]["tools"].is_object());
+        assert_eq!(
+            result["_meta"][protocol::META_SERVER_INFO]["name"],
+            "impulse"
+        );
+        assert!(result["ttlMs"].is_u64());
+        assert_eq!(result["cacheScope"], "private");
+
+        let list = rpc(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{{MODERN_META}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert!(list["result"]["ttlMs"].is_u64());
+        assert!(!list["result"]["tools"].as_array().unwrap().is_empty());
+
+        let call = rpc(
+            &server,
+            &format!(r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"system_info","arguments":{{}},{MODERN_META}}}}}"#),
+        )
+        .await;
+        assert_eq!(call["result"]["resultType"], "complete");
+        assert_eq!(call["result"]["isError"], false);
+        assert!(call["result"].get("ttlMs").is_none());
+
+        // `ping` was removed in 2026-07-28.
+        let ping = rpc(
+            &server,
+            &format!(r#"{{"jsonrpc":"2.0","id":3,"method":"ping","params":{{{MODERN_META}}}}}"#),
+        )
+        .await;
+        assert_eq!(ping["error"]["code"], protocol::METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_version_is_refused_before_any_tool_runs() {
+        let (server, read_calls, _) = probe_server();
+        let response = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"read_probe","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2030-01-01"}}}"#,
+        )
+        .await;
+        assert_eq!(
+            response["error"]["code"],
+            protocol::UNSUPPORTED_PROTOCOL_VERSION
+        );
+        assert_eq!(response["error"]["data"]["requested"], "2030-01-01");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tool_call_errors_split_between_protocol_errors_and_tool_results() {
+        let (server, read_calls, write_calls) = probe_server();
+
+        let unknown = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"no_such_tool"}}"#,
+        )
+        .await;
+        assert_eq!(unknown["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(unknown.get("result").is_none());
+
+        let no_name = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{}}"#,
+        )
+        .await;
+        assert_eq!(no_name["error"]["code"], protocol::INVALID_PARAMS);
+
+        let bad_args = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_probe","arguments":[]}}"#,
+        )
+        .await;
+        assert_eq!(bad_args["error"]["code"], protocol::INVALID_PARAMS);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+
+        // The MCP context lacks write access: the denial is a tool result the
+        // model can read, and the tool never runs.
+        let denied = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_probe","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Missing required capability"));
+        assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+        let allowed = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_probe"}}"#,
+        )
+        .await;
+        assert_eq!(allowed["result"]["isError"], false);
+        assert_eq!(allowed["result"]["content"][0]["text"], "probe executed");
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resources_over_json_rpc() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        let server = McpServer::new(
+            Arc::new(ToolRegistry::with_defaults()),
+            ToolContext {
+                impulse_dir: dir.path().to_path_buf(),
+                execution_origin: ExecutionOrigin::Test,
+                ..ToolContext::with_all_capabilities()
+            },
+        );
+        let list = rpc(
+            &server,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{{{MODERN_META}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(list["result"]["resources"][0]["uri"], "impulse://config");
+        assert_eq!(list["result"]["resultType"], "complete");
+
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        assert_eq!(read["result"]["contents"][0]["text"], "{}");
+
+        let unknown = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"impulse://nope"}}"#,
+        )
+        .await;
+        assert_eq!(unknown["error"]["code"], protocol::INVALID_PARAMS);
+
+        let missing = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"impulse://genome"}}"#,
+        )
+        .await;
+        assert_eq!(missing["error"]["code"], protocol::INTERNAL_ERROR);
+
+        let no_uri = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read"}"#,
+        )
+        .await;
+        assert_eq!(no_uri["error"]["code"], protocol::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn unknown_methods_and_bare_lines() {
+        let server = test_server();
+        let unknown = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#,
+        )
+        .await;
+        assert_eq!(unknown["error"]["code"], protocol::METHOD_NOT_FOUND);
+        assert_eq!(unknown["id"], 1);
+
+        // The older Impulse shape is still answered as before through the
+        // same entry point the transports use.
+        let bare = rpc(&server, r#"{"method":"tools/list"}"#).await;
+        assert!(bare.get("jsonrpc").is_none());
+        assert!(bare["tools"][0]["input_schema"].is_object());
     }
 }

@@ -68,7 +68,7 @@ locally. `—` means the dispatcher prints a direct-mode instruction instead of 
 | `tooling-schema` | Yes | — | Export tool schemas for agent discovery (`--format`) |
 | `tooling-validate` | Yes | — | Validate manifest-defined tools (`--json`) |
 | `tooling-reload` | Yes | — | Reload runtime tooling (`--json`) |
-| `mcp serve` | Yes | — | Serve registry-backed MCP interface (`--transport`, `--port`) |
+| `mcp serve` | Yes | — | Serve the tool registry as an MCP server (`--transport stdio\|tcp`, `--port`); see [MCP Server](#mcp-server) |
 | `agent-configure` | Yes | — | Configure Impulse Agent (`--provider`, `--model`, `--harness`); the API key comes from the environment (`--api-key` is refused because config.json never stores it) |
 | `agent-status` | Yes | — | Show agent status (`--json`) |
 | `agent-query` | Yes | — | Query the agent (`--prompt`, `--json`) |
@@ -136,6 +136,38 @@ use `--locked`. It rejects source-tree symlinks, and requires the detached subje
 Git-clean and its bounded source-tree byte manifest, including ignored paths, to remain unchanged
 after all fixed commands. Generated source-tree output makes the result inconclusive rather than
 passing.
+
+## MCP Server
+
+`impulse-rs mcp serve` speaks JSON-RPC 2.0, one message per line, so MCP clients can launch it
+over stdio. It accepts both protocol eras on the same connection:
+
+- **2026-07-28 (stateless):** no handshake. Each request names its revision in
+  `params._meta["io.modelcontextprotocol/protocolVersion"]`; `server/discover` lists the supported
+  revisions and capabilities. Results carry `resultType`, `_meta["io.modelcontextprotocol/serverInfo"]`,
+  and, for list and read results, `ttlMs` (5000) and `cacheScope` (`private`). An unknown revision
+  gets error -32022 with the supported list.
+- **2025-11-25 and earlier:** `initialize` negotiates one of 2025-11-25, 2025-06-18, 2025-03-26 or
+  2024-11-05, falling back to the newest when the client asks for another. `ping` still answers.
+
+Methods: `tools/list`, `tools/call`, `resources/list`, `resources/read`. Tools run with the MCP
+execution origin, so capabilities stay deny-by-default: a denied or failing tool comes back as a
+result with `isError: true`, while an unknown tool or bad arguments is a -32602 protocol error.
+Notifications get no reply. On stdio, stdout carries only protocol messages.
+
+A line without a `"jsonrpc"` member is answered in the older Impulse shape
+(`{"method": ..., "params": ...}` in, a bare result out), so existing scripts keep working.
+
+Example client entry (paths are placeholders):
+
+```json
+{"mcpServers": {"impulse": {"command": "impulse-rs", "args": ["--impulse-dir", "/path/to/.impulse", "mcp", "serve"]}}}
+```
+
+The protocol code lives in `impulse-rs/src/mcp/protocol.rs`, apart from the transports and tool
+dispatch, so a later spec revision is a change in one file. Impulse launches no external MCP
+servers today; the reserved `external_mcp_servers` config key is unused, and an allowlist should
+come with the first client that launches one.
 
 ## Feature Flags
 
