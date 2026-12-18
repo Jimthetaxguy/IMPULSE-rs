@@ -652,19 +652,21 @@ struct StubSupervisorLog {
 
 /// The payload text of the first user message of an Anthropic Messages body,
 /// whether its content is a plain string or a list of text blocks.
-fn first_user_text(body: &serde_json::Value) -> String {
+fn first_user_text(body: &serde_json::Value) -> Option<String> {
     let message = body["messages"]
-        .as_array()
-        .and_then(|messages| messages.iter().find(|m| m["role"] == "user"))
-        .expect("Supervisor request must carry a user message");
+        .as_array()?
+        .iter()
+        .find(|m| m["role"] == "user")?;
     match &message["content"] {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(""),
-        other => panic!("unexpected user content shape: {other}"),
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(blocks) => Some(
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(""),
+        ),
+        _ => None,
     }
 }
 
@@ -696,7 +698,9 @@ fn serve_stub_supervisor_request(
     let mut api_key = None;
     loop {
         let mut header = String::new();
-        reader.read_line(&mut header).unwrap();
+        if reader.read_line(&mut header).is_err() {
+            return;
+        }
         let header = header.trim_end();
         if header.is_empty() {
             break;
@@ -704,14 +708,25 @@ fn serve_stub_supervisor_request(
         if let Some((name, value)) = header.split_once(':') {
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().unwrap();
+                content_length = value.parse().unwrap_or(0);
             } else if name.eq_ignore_ascii_case("x-api-key") {
                 api_key = Some(value.to_string());
             }
         }
     }
     let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).unwrap();
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    // Parsed before the log lock is taken, so bad input answers 400 instead
+    // of panicking with the lock held and poisoning it.
+    let parsed = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|request| {
+            let payload = first_user_text(&request)
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?;
+            Some((request, payload))
+        });
 
     let (status, reply) = {
         let mut log = log.lock().unwrap();
@@ -723,10 +738,7 @@ fn serve_stub_supervisor_request(
                 "401 Unauthorized",
                 serde_json::json!({"type": "error", "error": {"type": "authentication_error", "message": "stub refuses any other key"}}),
             )
-        } else {
-            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let payload: serde_json::Value =
-                serde_json::from_str(&first_user_text(&request)).expect("review payload is JSON");
+        } else if let Some((request, payload)) = parsed {
             let envelope = serde_json::json!({
                 "contract_version": payload["contract_version"],
                 "task_id": payload["task_id"],
@@ -750,6 +762,11 @@ fn serve_stub_supervisor_request(
                     "stop_reason": "end_turn",
                     "usage": {"input_tokens": 1, "output_tokens": 1}
                 }),
+            )
+        } else {
+            (
+                "400 Bad Request",
+                serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "stub could not read the review payload"}}),
             )
         }
     };
@@ -806,6 +823,8 @@ fn start_daemon_with_stub_supervisor(repo: &Path, base_url: &str) -> (DaemonGuar
         "MINIMAX_BASE_URL",
         "IMPULSE_PROVIDER",
         "IMPULSE_MODEL",
+        // Promotion reindexes memory; never run a developer's own embedder.
+        "IMPULSE_EMBED_SCRIPT",
         "HTTP_PROXY",
         "http_proxy",
         "HTTPS_PROXY",
@@ -856,14 +875,17 @@ fn control_cli(repo: &Path, socket: &Path, project_id: &str, task_id: &str, args
     output.stdout
 }
 
-/// The README's forcing function, as one process-level run: a real daemon
-/// binary takes a profiled Builder task from claim through daemon-run
-/// verification, a daemon-run Supervisor review by its own configured API
-/// agent, and operator approval, and stages exactly one daemon-profiled
-/// memory candidate, which the operator then promotes from the CLI.
+/// Every daemon-owned producer in one process-level run: a real daemon binary
+/// takes a profiled Builder task from claim (the test drives the control CLI
+/// with a profiled launch's routing environment; no Builder agent process is
+/// launched) through daemon-run verification, a Supervisor review by the
+/// daemon's own configured API agent, and operator approval, and stages
+/// exactly one daemon-profiled memory candidate, which the operator then
+/// promotes from the CLI.
 ///
 /// The Supervisor's provider is a loopback stub reached through
-/// `ANTHROPIC_BASE_URL`, so the test makes no network call and spends nothing.
+/// `ANTHROPIC_BASE_URL`, so no model call leaves the machine and nothing is
+/// spent.
 #[tokio::test]
 async fn real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_candidate() {
     let supervisor_rationale = "stub-supervisor-rationale-must-not-become-memory";
@@ -952,12 +974,10 @@ async fn real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_ca
         verified.review_state,
         GovernedReviewState::AwaitingSupervisor
     );
-    assert!(verified
-        .latest_verification()
-        .unwrap()
-        .commands
-        .iter()
-        .all(|command| command.success));
+    let verification = verified.latest_verification().unwrap();
+    assert_eq!(verification.outcome, GovernedVerificationOutcome::Passed);
+    assert!(!verification.commands.is_empty());
+    assert!(verification.commands.iter().all(|command| command.success));
     assert_eq!(
         stub_log.lock().unwrap().calls,
         0,
@@ -987,6 +1007,10 @@ async fn real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_ca
     assert_eq!(reviewed.review_state, GovernedReviewState::AwaitingOperator);
     let verdict = reviewed.latest_supervisor_verdict().unwrap();
     assert_eq!(verdict.verdict, SupervisorVerdictKind::RecommendAccept);
+    assert_eq!(
+        verdict.rationale, supervisor_rationale,
+        "the recorded verdict must be the stub's reply"
+    );
     assert_eq!(verdict.actor.kind, GovernedActorKind::Supervisor);
     assert!(
         verdict.actor.id.starts_with("impulse-agent:api:anthropic:"),
@@ -1066,15 +1090,22 @@ async fn real_daemon_profiled_run_reaches_acceptance_with_one_daemon_profiled_ca
     let promoted: ProjectOpsSnapshot =
         ok_from_response(client.send(DaemonRequest::GetOpsSnapshot).await.unwrap());
     assert_eq!(promoted.memory_candidates.len(), 1);
-    assert!(
-        !matches!(
-            promoted.memory_candidates[0].status,
-            MemoryCandidateStatus::PendingReview
-        ),
-        "promotion must decide the one candidate"
-    );
+    let MemoryCandidateStatus::Promoted {
+        record_id,
+        decided_by,
+        ..
+    } = &promoted.memory_candidates[0].status
+    else {
+        panic!(
+            "promotion must promote the one candidate, got {:?}",
+            promoted.memory_candidates[0].status
+        );
+    };
+    assert_eq!(decided_by.kind, GovernedActorKind::Operator);
+    assert_eq!(decided_by.id, "proof-operator");
     let memory_after =
         std::fs::read_to_string(&memory_path).expect("promotion writes MEMORY.jsonl");
+    assert!(memory_after.contains(record_id.as_str()));
     assert!(memory_after.contains(candidate.id.as_str()));
     for excluded in [worker_prose, supervisor_rationale, operator_prose] {
         assert!(!memory_after.contains(excluded));
