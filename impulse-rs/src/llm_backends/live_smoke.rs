@@ -20,7 +20,9 @@
 //! reads (`IMPULSE_PROVIDER`, `IMPULSE_MODEL` and the provider's own key).
 //! The live test adds any `budgets.prices` from `config.json`, so a
 //! provider without a built-in price can be smoke-tested once the operator
-//! gives it one; without a price it is refused before any call.
+//! gives it one; without a price it is refused before any call. A config
+//! price never lowers a built-in list price here (see
+//! [`live_smoke_prices`]).
 
 use std::time::Duration;
 
@@ -89,14 +91,46 @@ pub fn live_smoke_contract() -> LoopContract {
 /// The most the smoke request could cost on `model`, from its list price,
 /// or `None` when the model has no price.
 pub fn live_smoke_worst_case_micro_usd(prices: &PriceTable, model: &str) -> Option<u64> {
-    let worst = Usage {
+    prices.price_for(model).map(|price| worst_case_cost(&price))
+}
+
+/// The prices a smoke run is checked against: `configured`, except that a
+/// model with a built-in list price is never priced below it. A low or zero
+/// price in `config.json` could otherwise make the cap meaningless for a
+/// model whose real cost is known.
+pub fn live_smoke_prices(configured: PriceTable) -> PriceTable {
+    let builtin = PriceTable::builtin();
+    let mut prices = configured.clone();
+    let names: Vec<String> = builtin
+        .models()
+        .chain(configured.models())
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for name in names {
+        let Some(list) = builtin.price_for(&name) else {
+            continue;
+        };
+        let lower = match configured.price_for(&name) {
+            Some(set) => worst_case_cost(&set) < worst_case_cost(&list),
+            None => true,
+        };
+        if lower {
+            prices = prices.with_price(name, list);
+        }
+    }
+    prices
+}
+
+fn worst_case_usage() -> Usage {
+    Usage {
         input_tokens: LIVE_SMOKE_PROMPT.len() as u32 + INPUT_FRAMING_ALLOWANCE,
         output_tokens: LIVE_SMOKE_MAX_OUTPUT_TOKENS,
         ..Usage::default()
-    };
-    prices
-        .price_for(model)
-        .map(|price| price.cost_micro_usd(&worst))
+    }
+}
+
+fn worst_case_cost(price: &crate::llm_backends::ModelPrice) -> u64 {
+    price.cost_micro_usd(&worst_case_usage())
 }
 
 /// Sends the smoke prompt through `provider` and checks the result.
@@ -123,7 +157,9 @@ pub async fn run_live_smoke(
     .with_price_table(prices);
     agent.max_tokens = Some(LIVE_SMOKE_MAX_OUTPUT_TOKENS);
     agent.temperature = 0.0;
-    let model = agent.model.clone();
+    // Price the model the first round will actually request, which the
+    // step-model resolver may choose differently from the configured one.
+    let model = agent.request_model(0);
 
     let worst = live_smoke_worst_case_micro_usd(agent.price_table(), &model).ok_or_else(|| {
         format!(
@@ -159,18 +195,19 @@ pub async fn run_live_smoke(
     if report.tokens_used == 0 {
         return Err(format!("{provider_name} reported no token usage"));
     }
-    if report.tokens_used > LIVE_SMOKE_MAX_TOKENS {
+    // At or over, as the loop's own budget counts a reached cap as spent.
+    if report.tokens_used >= LIVE_SMOKE_MAX_TOKENS {
         return Err(format!(
-            "{provider_name} reported {} tokens, over the {LIVE_SMOKE_MAX_TOKENS} token cap",
+            "{provider_name} reported {} tokens, reaching the {LIVE_SMOKE_MAX_TOKENS} token cap",
             report.tokens_used
         ));
     }
     if report.unpriced_rounds != 0 {
         return Err("the round was served by a model with no price".to_string());
     }
-    if report.cost_micro_usd > LIVE_SMOKE_MAX_COST_MICRO_USD {
+    if report.cost_micro_usd >= LIVE_SMOKE_MAX_COST_MICRO_USD {
         return Err(format!(
-            "estimated spend {} went over the {} cap",
+            "estimated spend {} reached the {} cap",
             format_micro_usd(report.cost_micro_usd),
             format_micro_usd(LIVE_SMOKE_MAX_COST_MICRO_USD)
         ));
@@ -214,6 +251,8 @@ mod tests {
         requests: Arc<Mutex<Vec<ChatRequest>>>,
         reply: &'static str,
         usage: Usage,
+        /// The model the response names; the requested one when `None`.
+        serving: Option<&'static str>,
     }
 
     impl RecordingProvider {
@@ -224,6 +263,7 @@ mod tests {
                     requests: Arc::clone(&requests),
                     reply,
                     usage,
+                    serving: None,
                 },
                 requests,
             )
@@ -239,7 +279,9 @@ mod tests {
             "smoke-model"
         }
         async fn chat(&self, request: ChatRequest) -> AgentResult<ChatResponse> {
-            let model = request.model.clone();
+            let model = self
+                .serving
+                .map_or_else(|| request.model.clone(), str::to_string);
             self.requests.lock().unwrap().push(request);
             Ok(ChatResponse {
                 content: self.reply.to_string(),
@@ -300,13 +342,8 @@ mod tests {
     #[test]
     fn test_every_built_in_model_fits_the_cap_in_the_worst_case() {
         let prices = PriceTable::builtin();
-        for model in [
-            "claude-fable-5-2",
-            "claude-fable-5-1",
-            "claude-opus-5-5",
-            "claude-sonnet-4-6",
-            "claude-haiku-5-5",
-        ] {
+        assert!(prices.models().count() > 10, "the whole table is checked");
+        for (model, _) in prices.models() {
             let worst = live_smoke_worst_case_micro_usd(&prices, model).expect("priced");
             assert!(
                 worst <= LIVE_SMOKE_MAX_COST_MICRO_USD,
@@ -326,6 +363,7 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1, "exactly one call");
         let request = &requests[0];
+        assert_eq!(request.model, "smoke-model", "the priced model is sent");
         assert_eq!(request.max_tokens, Some(LIVE_SMOKE_MAX_OUTPUT_TOKENS));
         assert!(request.tools.is_empty(), "no tools are offered");
         assert_eq!(request.messages.len(), 1);
@@ -378,6 +416,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_reply_whose_spend_reaches_the_money_cap_fails() {
+        // $50 per million input tokens: the worst case (96 in) is $0.0048,
+        // inside the cap, but a reply billing 300 input tokens is $0.015.
+        let prices = PriceTable::empty().with_price("smoke-model", ModelPrice::flat(50_000_000, 0));
+        let (provider, _requests) = RecordingProvider::new("pong", usage(300, 2));
+
+        let err = run_live_smoke(Box::new(provider), None, prices)
+            .await
+            .expect_err("fails");
+
+        assert!(err.contains("estimated spend"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_a_round_served_by_an_unpriced_model_fails() {
+        let (mut provider, requests) = RecordingProvider::new("pong", usage(20, 2));
+        provider.serving = Some("someone-elses-model");
+
+        let err = run_live_smoke(Box::new(provider), None, priced())
+            .await
+            .expect_err("fails");
+
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(
+            err.contains("someone-elses-model") || err.contains("no price"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_config_prices_cannot_lower_a_built_in_price() {
+        let list = PriceTable::builtin()
+            .price_for("claude-sonnet-4-6")
+            .expect("built in");
+        let higher = ModelPrice::flat(list.input * 2, list.output * 2);
+        let local = ModelPrice::flat(0, 0);
+        let configured = PriceTable::builtin()
+            .with_price("claude-sonnet-4-6", ModelPrice::flat(0, 0))
+            .with_price("claude-opus-5-5", higher)
+            .with_price("qwen3:32b", local);
+
+        let prices = live_smoke_prices(configured);
+
+        assert_eq!(prices.price_for("claude-sonnet-4-6"), Some(list));
+        assert_eq!(prices.price_for("claude-opus-5-5"), Some(higher));
+        assert_eq!(prices.price_for("qwen3:32b"), Some(local));
+    }
+
+    #[tokio::test]
     async fn test_a_reply_without_usage_fails() {
         let (provider, _requests) = RecordingProvider::new("pong", usage(0, 0));
 
@@ -402,9 +489,11 @@ mod tests {
         let provider = crate::llm_backends::provider_from_env().expect("IMPULSE_PROVIDER");
         // Built-in list prices plus any budgets.prices from config.json.
         let impulse_dir = crate::ion_repl::history::impulse_home();
-        let prices = crate::ion_repl::budgets::load(&impulse_dir)
-            .unwrap_or_else(|reason| panic!("config.json budgets section is invalid: {reason}"))
-            .prices;
+        let prices = live_smoke_prices(
+            crate::ion_repl::budgets::load(&impulse_dir)
+                .unwrap_or_else(|reason| panic!("config.json budgets section is invalid: {reason}"))
+                .prices,
+        );
 
         let outcome = run_live_smoke(
             crate::llm_backends::build_provider(provider),

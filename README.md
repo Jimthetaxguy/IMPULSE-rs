@@ -320,13 +320,15 @@ CI. It also requires `IMPULSE_RUN_LIVE_PROVIDER_TEST=1`, and should run only wit
 owner's approval because it spends money:
 
 ```bash
+cd impulse-rs
 IMPULSE_RUN_LIVE_PROVIDER_TEST=1 cargo test --lib live_smoke -- --ignored
 ```
 
-It sends one short prompt with no tools and asks for at most 16 output tokens. Before calling, it
-prices the worst case for that request and refuses if the model has no price or could exceed the
-cap. Built-in prices cover Anthropic models; give another provider's model a price under
-`budgets.prices` in `config.json` to smoke-test it. Covering every provider in one run is still a
+It uses the model named by `IMPULSE_MODEL`, or the provider's default. It sends one short prompt
+with no tools and asks for at most 16 output tokens. Before calling, it prices the worst case for
+that request and refuses if the model has no price or could exceed the cap. Built-in prices cover
+Anthropic models; give another provider's model a price under `budgets.prices` in `config.json`
+to smoke-test it. A config price lower than a built-in list price is ignored for this test. Covering every provider in one run is still a
 gap, not a reason to add mock provider behavior to shipping code.
 
 ## Tests
