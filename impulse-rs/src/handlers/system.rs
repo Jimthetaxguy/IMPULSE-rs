@@ -425,9 +425,7 @@ pub(crate) async fn handle_mcp(
                 tooling::ExecutionOrigin::Mcp,
                 get_session_id(None),
             );
-            if let Some(note) =
-                refresh_manifest_for_mcp(state.storage().base_path(), registry.as_ref())
-            {
+            if let Some(note) = refresh_manifest_for_mcp(impulse_dir, registry.as_ref()) {
                 // stdout belongs to JSON-RPC on the stdio transport.
                 eprintln!("impulse-rs mcp: {note}");
             }
@@ -448,17 +446,36 @@ pub(crate) async fn handle_mcp(
 /// letting it stop the server. An MCP client launches the server from
 /// whatever directory it likes, so a missing Impulse folder is normal: it is
 /// left uncreated (no `.impulse` appears in the client's working directory)
-/// and the server runs without the manifest. Returns a note for stderr when
-/// the manifest was not written.
+/// and the server runs without the manifest. Any failure to build or write
+/// the manifest, an agent registry that won't load included, is reported
+/// rather than fatal: the MCP server never reads the manifest, and many
+/// clients hide stderr, so the note is the only sign. Returns a note for
+/// stderr when the manifest was not written.
 pub(crate) fn refresh_manifest_for_mcp(
     impulse_dir: &Path,
     registry: &tooling::ToolRegistry,
 ) -> Option<String> {
-    if !impulse_dir.is_dir() {
-        return Some(format!(
-            "{} does not exist, so serving without a capabilities manifest; `impulse-rs init` with the same --impulse-dir creates it",
-            impulse_dir.display()
-        ));
+    let skipped = "so serving without a capabilities manifest";
+    match std::fs::metadata(impulse_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Some(format!(
+                "{} is not a folder, {skipped}",
+                impulse_dir.display()
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "{} does not exist, {skipped}; `impulse-rs init` with the same --impulse-dir creates it",
+                impulse_dir.display()
+            ))
+        }
+        Err(err) => {
+            return Some(format!(
+                "{} could not be checked ({err}), {skipped}",
+                impulse_dir.display()
+            ))
+        }
     }
     match refresh_capabilities_manifest(impulse_dir, registry) {
         Ok(_) => None,
@@ -690,6 +707,16 @@ mod mcp_manifest_tests {
             None
         );
         assert!(tmp.path().join("impulse-capabilities.json").is_file());
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_impulse_dir_is_named_as_not_a_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let impulse_dir = tmp.path().join(".impulse");
+        std::fs::write(&impulse_dir, "").unwrap();
+        let note = refresh_manifest_for_mcp(&impulse_dir, &registry(tmp.path()))
+            .expect("a file in its place gets a note");
+        assert!(note.contains("is not a folder"), "{note}");
     }
 
     #[test]
