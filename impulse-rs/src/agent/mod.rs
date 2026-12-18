@@ -1263,23 +1263,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn governed_stateless_review_rejects_generic_harness_before_spawn() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::TempDir::new().unwrap();
         let sentinel = temp.path().join("harness-spawned");
         let harness = temp.path().join("fake-harness.sh");
-        std::fs::write(
+        write_executable_script(
             &harness,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf spawned > '{}'\nprintf '{{}}'\n",
                 sentinel.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&harness).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&harness, permissions).unwrap();
-
+        );
         let mut agent = ImpulseAgent::new(ImpulseAgentConfig::harness(ImpulseHarness::ClaudeCode))
             .unwrap()
             .with_test_harness_command(harness);
@@ -1931,20 +1924,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_harness_reply_over_the_cap_is_refused_not_kept() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let harness = dir.path().join("claude");
-        std::fs::write(
+        write_executable_script(
             &harness,
-            format!(
+            &format!(
                 "#!/bin/sh\nhead -c {} /dev/zero\n",
                 MAX_HARNESS_STDOUT_BYTES + 1
             ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&harness).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&harness, permissions).unwrap();
+        );
         let agent = ImpulseAgent::new(ImpulseAgentConfig::harness(ImpulseHarness::ClaudeCode))
             .unwrap()
             .with_test_harness_command(harness);
@@ -1961,6 +1949,37 @@ mod tests {
         assert!(error.to_string().contains("reply limit"), "{error}");
     }
 
+    /// Writes an executable test script without this process ever holding a
+    /// write handle on it. `std::fs::write` plus `chmod` leaves a window in
+    /// which another test thread can fork and the child inherits the open
+    /// write descriptor; exec of the script then fails with `ETXTBSY` ("Text
+    /// file busy"). A short-lived `sh` writes the file instead, so the only
+    /// writer is a process that has exited before the script is run.
+    fn write_executable_script(path: &std::path::Path, content: &str) {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let mut writer = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("cat > \"$1\" && chmod 755 \"$1\"")
+                .arg("sh")
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn script writer");
+            writer
+                .stdin
+                .take()
+                .expect("script writer stdin")
+                .write_all(content.as_bytes())
+                .expect("send script to writer");
+            let status = writer.wait().expect("wait for script writer");
+            assert!(status.success(), "script writer failed: {status}");
+        }
+        #[cfg(not(unix))]
+        std::fs::write(path, content).expect("write test script");
+    }
+
     /// Writes an executable shell script into a fresh temp directory that
     /// just sleeps, standing in for a hung harness CLI
     /// without depending on a real `claude`/`codex`/`gemini` binary being
@@ -1968,16 +1987,8 @@ mod tests {
     fn write_hanging_fake_harness_binary() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let script_path = dir.path().join("claude");
-        std::fs::write(&script_path, "#!/bin/sh\nsleep 30\n").expect("write fake harness script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script_path)
-                .expect("stat fake harness script")
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script_path, perms).expect("chmod fake harness script");
-        }
+        write_executable_script(&script_path, "#!/bin/sh\nsleep 30\n");
+
         (dir, script_path)
     }
 
@@ -2030,38 +2041,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let script_path = dir.path().join("claude");
         let pid_file = dir.path().join("harness-pids");
-        std::fs::write(
-            &script_path,
-            format!(
+        write_executable_script(&script_path, &format!(
                 "#!/bin/sh\nsleep 60 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{}\"\nwait\n",
                 pid_file.display()
-            ),
-        )
-        .expect("write fake harness script");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script_path)
-                .expect("stat fake harness script")
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script_path, perms).expect("chmod fake harness script");
-        }
+            ));
+
         (dir, script_path, pid_file)
     }
 
     /// Writes an executable fake harness named `claude` running `body`.
     #[cfg(unix)]
     fn write_fake_harness(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let script_path = dir.path().join("claude");
-        std::fs::write(&script_path, format!("#!/bin/sh\n{body}\n"))
-            .expect("write fake harness script");
-        let mut perms = std::fs::metadata(&script_path)
-            .expect("stat fake harness script")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).expect("chmod fake harness script");
+        write_executable_script(&script_path, &format!("#!/bin/sh\n{body}\n"));
         (dir, script_path)
     }
 
