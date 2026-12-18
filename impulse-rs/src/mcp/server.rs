@@ -373,11 +373,27 @@ impl McpServer {
     /// Before, `resources/list` and `resources/read` checked neither, so a
     /// client could read these files even where every file-reading tool was
     /// refused.
-    fn may_read_resource(&self, path: &std::path::Path) -> bool {
-        self.ctx
+    /// The path to read for a resource file, when this server's file-read
+    /// permissions allow it. The path is resolved once (symlinks and `..`)
+    /// and that same path is both checked and read, so a symlink swapped in
+    /// between the two can't redirect the read. `config.json` is checked
+    /// against the roots only, because what is served from it is its
+    /// shareable view, not the file.
+    fn readable_resource_path(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        if !self
+            .ctx
             .allowed_capabilities
             .contains(&Capability::FileSystemRead)
-            && self.ctx.is_path_allowed(path, false)
+        {
+            return None;
+        }
+        let resolved = crate::tooling::secure_resolve(path);
+        let allowed = if path.file_name() == Some(std::ffi::OsStr::new("config.json")) {
+            self.ctx.is_path_in_roots(&resolved, false)
+        } else {
+            self.ctx.is_path_allowed(&resolved, false)
+        };
+        allowed.then_some(resolved)
     }
 
     /// List available Impulse resources for MCP clients.
@@ -415,7 +431,7 @@ impl McpServer {
 
         for (uri, filename, desc, mime) in &resource_defs {
             let path = base.join(filename);
-            if path.exists() && self.may_read_resource(&path) {
+            if path.exists() && self.readable_resource_path(&path).is_some() {
                 resources.push(serde_json::json!({
                     "uri": uri,
                     "name": filename,
@@ -440,10 +456,9 @@ impl McpServer {
             _ => return Err(ResourceError::UnknownUri),
         };
 
-        let path = base.join(filename);
-        if !self.may_read_resource(&path) {
+        let Some(path) = self.readable_resource_path(&base.join(filename)) else {
             return Err(ResourceError::NotPermitted);
-        }
+        };
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 let content = if filename == "config.json" {
@@ -540,26 +555,10 @@ fn not_permitted_message(uri: &str) -> String {
 const INVALID_CONFIG_MESSAGE: &str =
     "config.json is not valid Impulse configuration, so it is not served";
 
-/// `config.json` with only what `Config` would write back: each key the file
-/// sets, valued as `Config` parsed and would save it. A field that is never
-/// saved (the agent API key), a key `Config` doesn't know, and an unknown
-/// field nested in a known section are left out, even when someone wrote
-/// them into the file by hand. Keys the file doesn't set stay out, so a
-/// short config is served short. `None` when the file isn't valid
-/// configuration.
+/// `config.json` as [`crate::state::config_view::shareable_config`] shows it,
+/// pretty-printed. `None` when the file isn't valid configuration.
 fn effective_config_text(raw: &str) -> Option<String> {
-    let serde_json::Value::Object(written) = serde_json::from_str(raw).ok()? else {
-        return None;
-    };
-    let config: crate::state::Config = serde_json::from_str(raw).ok()?;
-    let serde_json::Value::Object(saved) = serde_json::to_value(&config).ok()? else {
-        return None;
-    };
-    let served: serde_json::Map<String, serde_json::Value> = written
-        .keys()
-        .filter_map(|key| Some((key.clone(), saved.get(key)?.clone())))
-        .collect();
-    serde_json::to_string_pretty(&served).ok()
+    serde_json::to_string_pretty(&crate::state::config_view::shareable_config(raw)?).ok()
 }
 
 /// The text and MIME type a resource file is served as. `add-decision` and
@@ -1471,6 +1470,118 @@ mod tests {
             .process_request(r#"{"method":"resources/read","params":{"uri":"impulse://genome"}}"#)
             .await;
         assert_eq!(bare["error"]["code"], protocol::INVALID_PARAMS);
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"impulse://genome"}}"#,
+        )
+        .await;
+        assert_eq!(read["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(read.get("result").is_none(), "{read}");
+    }
+
+    /// A client sees one view of the configuration, whichever way it asks:
+    /// the resource and `config_get` agree, and `file_read` won't hand over
+    /// the file itself, which would carry what the view leaves out.
+    #[tokio::test]
+    async fn a_client_gets_one_view_of_config_and_never_the_raw_file() {
+        let root = tempfile::tempdir().unwrap();
+        let server = served_project(root.path(), &crate::state::Config::default());
+        let config_path = root.path().join(".impulse/config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "log_level": "debug",
+                "context_injection_min_score": 0.6,
+                "impulse_agent_api_key": "sk-not-real-123",
+                "conflict_webhook_url": "https://hooks.example.com/T0/B0/hook-secret",
+                "model_endpoints": {
+                    "profiles": {
+                        "local": {
+                            "protocol": "openai_chat",
+                            "base_url": "https://me:pw-secret@llm.example.com/v1",
+                            "auth": { "kind": "bearer_env", "env": "LLM_KEY" },
+                            "model": "m"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let secrets = ["sk-not-real-123", "hook-secret", "pw-secret"];
+
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+        let served: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            served["context_injection_min_score"],
+            serde_json::json!(0.6)
+        );
+        assert_eq!(
+            served["model_endpoints"]["profiles"]["local"]["base_url"],
+            "https://llm.example.com/v1"
+        );
+
+        let tool = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"config_get","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(tool["result"]["isError"], false, "{tool}");
+        assert_eq!(tool["result"]["structuredContent"]["config"], served);
+
+        let key = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"config_get","arguments":{"key":"impulse_agent_api_key"}}}"#,
+        )
+        .await;
+        assert_eq!(key["result"]["structuredContent"]["found"], false, "{key}");
+
+        let raw = rpc(
+            &server,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "file_read", "arguments": {"path": config_path}}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(raw["result"]["isError"], true, "{raw}");
+
+        for reply in [&read, &tool, &key, &raw] {
+            for secret in secrets {
+                assert!(!reply.to_string().contains(secret), "{secret} in {reply}");
+            }
+        }
+    }
+
+    /// A config.json that is a symlink out of the read roots is neither
+    /// listed nor read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_config_symlinked_outside_the_roots_is_not_served() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("config.json");
+        std::fs::write(&target, r#"{"log_level":"outside-value"}"#).unwrap();
+        let server = served_project(root.path(), &crate::state::Config::default());
+        std::os::unix::fs::symlink(&target, root.path().join(".impulse/config.json")).unwrap();
+
+        let list = server
+            .process_request(r#"{"method":"resources/list"}"#)
+            .await;
+        assert_eq!(list["resources"], serde_json::json!([]), "{list}");
+        let read = rpc(
+            &server,
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"impulse://config"}}"#,
+        )
+        .await;
+        assert_eq!(read["error"]["code"], protocol::INVALID_PARAMS);
+        assert!(!read.to_string().contains("outside-value"));
     }
 
     #[tokio::test]

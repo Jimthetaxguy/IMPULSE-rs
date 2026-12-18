@@ -7,6 +7,7 @@
 
 pub mod config;
 mod config_keys;
+pub mod config_view;
 mod governed_task;
 mod memory_candidate;
 pub mod memory_record;

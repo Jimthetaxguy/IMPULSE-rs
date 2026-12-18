@@ -161,12 +161,27 @@ failing tool or invalid argument values come back as a result with `isError: tru
 whose file doesn't exist yet is -32602, as MCP asks for a resource that does not exist.
 Resources follow the same file-read rule as tools: they are listed and readable only when the
 server has the `filesystem_read` capability and the file sits under
-`tool_execution.allowed_read_roots` (by default the project and its `.impulse`). Otherwise they
-are left out of the list and a read gets -32602 saying they are outside the server's read
-permissions. `impulse://config` serves only the keys the file sets that Impulse would save,
-with the values it parsed, so a field that is never saved (the agent API key) or an unknown key
-written in by hand is not served. A `config.json` that isn't valid configuration gets -32603 and
-is not served.
+`tool_execution.allowed_read_roots` (by default the project and its `.impulse`; an empty list
+allows any path). Otherwise they are left out of the list and a read gets -32602 saying they are
+outside the server's read permissions. A symlink is followed before the check, and the checked
+path is the one read.
+
+A client sees one view of `config.json`, whether it reads `impulse://config` or calls
+`config_get`:
+
+- Only keys the file sets and Impulse knows are shown. A field Impulse never saves (the agent
+  API key) and any unknown key written in by hand are left out.
+- `model_endpoints` and `blackboard` are shown as their own types write them; a section with a
+  field its type doesn't know is left out.
+- A set `conflict_webhook_url` shows as `[redacted]`, and a user name or password in any URL is
+  removed.
+- Numbers, strings and booleans are shown as the file writes them.
+
+A `config.json` that isn't valid configuration is not shown: the resource gets -32603, and
+`config_get` returns an error. For MCP and voice callers, read tools such as `file_read` refuse an
+Impulse `config.json` as a plain file, since it would carry what the view leaves out. The
+resource is listed whenever the file is within the read roots, so a read of an invalid
+`config.json` can still fail with -32603.
 Notifications, client responses and blank lines get no reply. On stdio, stdout carries only
 protocol messages. A line over 10 MB gets one error with a null id and then ends the session,
 because the rest of the line can't be skipped safely.

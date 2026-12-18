@@ -2,7 +2,9 @@
 //!
 //! Allows agents to inspect the Impulse config (injection mode,
 //! stewardship settings, retrieval config, etc.) without parsing
-//! config.json manually.
+//! config.json manually. It returns the shareable view from
+//! `state::config_view`, never the file as it stands, so a hand-written API
+//! key, an unknown key or a password in a URL is not shown.
 
 use async_trait::async_trait;
 
@@ -74,14 +76,25 @@ impl DynamicTool for ConfigGetTool {
 
         // The sandbox checked `impulse_dir`, not this file inside it: a
         // config.json symlinked out of an allowed root would be followed.
-        if !ctx.is_path_allowed(&config_path, false) {
+        // Resolve once and read the path that was checked. Only the roots
+        // count here, not the refusal of a raw config.json that read tools
+        // give remote callers: what this tool returns is the shareable view.
+        let config_path = crate::tooling::secure_resolve(&config_path);
+        if !ctx.is_path_in_roots(&config_path, false) {
             return Err(ToolError::PathNotAllowed(config_path.display().to_string()));
         }
         let content = std::fs::read_to_string(&config_path)
             .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read config: {}", e)))?;
 
-        let config: serde_json::Value = serde_json::from_str(&content)
-            .map_err(|e| ToolError::ExecutionFailed(format!("Invalid config JSON: {}", e)))?;
+        // Never the file as it stands: a hand-written API key, unknown keys
+        // and URL credentials are left out (see `state::config_view`).
+        let config = crate::state::config_view::shareable_config(&content)
+            .map(serde_json::Value::Object)
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "config.json is not valid Impulse configuration, so it is not shown".into(),
+                )
+            })?;
 
         if let Some(k) = key {
             // Return specific key
