@@ -31,6 +31,7 @@ use crate::loop_contract::{
 // Re-export all providers from consolidated anthropic.rs
 pub mod anthropic;
 pub use anthropic::{AnthropicProvider, MinimaxProvider, OpenAiProvider, WireFormat};
+pub mod live_smoke;
 pub mod pricing;
 pub use pricing::{ModelPrice, PriceTable};
 
