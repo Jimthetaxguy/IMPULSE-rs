@@ -135,6 +135,18 @@ pub async fn dispatch(
                 anyhow::bail!("Verification failed");
             }
         }
+        Commands::Mcp { subcommand } => {
+            // Local: the MCP server never talks to the daemon, and on stdio
+            // its stdout must carry nothing but JSON-RPC, so the catch-all's
+            // "use direct mode" line would corrupt the session.
+            let state = std::sync::Arc::new(
+                crate::state::State::new(impulse_dir.to_path_buf())
+                    .context("Failed to initialize impulse state")?,
+            );
+            super::system::handle_mcp(&state, impulse_dir, subcommand)
+                .await
+                .context("Failed to handle mcp command")?;
+        }
         Commands::Describe => {
             let fmt = format.unwrap_or(envelope::OutputFormat::Json);
             super::describe::handle_describe(fmt)
