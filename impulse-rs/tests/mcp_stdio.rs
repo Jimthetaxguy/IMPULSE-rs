@@ -77,3 +77,53 @@ fn stdio_server_speaks_only_json_rpc_on_stdout() {
     assert!(discover["ttlMs"].is_u64());
     assert_eq!(discover["cacheScope"], "private");
 }
+
+/// An MCP client can launch the server from a directory that has no Impulse
+/// folder. The server still answers, says why it has no capabilities manifest
+/// on stderr, and leaves the client's directory as it found it.
+#[test]
+fn stdio_server_runs_without_an_impulse_folder_and_does_not_create_one() {
+    let home = tempfile::tempdir().unwrap();
+    let impulse_dir = home.path().join(".impulse");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_impulse-rs"))
+        .arg("--impulse-dir")
+        .arg(&impulse_dir)
+        .args(["mcp", "serve", "--transport", "stdio"])
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn impulse-rs mcp serve");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"e2e","version":"0"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"resources/list"}}"#
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr}");
+
+    let replies: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(replies[1]["result"]["resources"], serde_json::json!([]));
+    assert!(
+        !impulse_dir.exists(),
+        "mcp serve must not create an Impulse folder"
+    );
+}
