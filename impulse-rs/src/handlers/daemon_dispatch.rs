@@ -134,9 +134,8 @@ pub async fn dispatch(
             }
         }
         Commands::Mcp { subcommand } => {
-            // Local: the MCP server never talks to the daemon, and on stdio
-            // its stdout must carry nothing but JSON-RPC, so the catch-all's
-            // "use direct mode" line would corrupt the session.
+            // Local: the MCP server never talks to the daemon, so it runs in
+            // this process exactly as in direct mode.
             let state = std::sync::Arc::new(
                 crate::state::State::new(impulse_dir.to_path_buf())
                     .context("Failed to initialize impulse state")?,
@@ -230,7 +229,9 @@ pub async fn dispatch(
 /// the hook commands, which fail open, `--daemon` commands report it as an
 /// error so scripts and agents see a nonzero exit instead of a silent success.
 fn daemon_failure(err: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("{err}")
+    // `{:#}` keeps the whole cause chain, so the OS error (no such socket,
+    // permission denied, timed out) reaches the caller.
+    anyhow::anyhow!("{err:#}")
 }
 
 /// The `result` of an `Ok` daemon response; an `Error` response, an
@@ -752,7 +753,10 @@ async fn handle_session_conflicts(
     let sid = match get_session_id(session_id) {
         Some(s) => s,
         None => {
-            anyhow::bail!("No session_id. Use --session-id or IMPULSE_SESSION_ID");
+            // Same as direct mode: a missing session id is a usage hint, not
+            // a daemon failure.
+            eprintln!("Error: No session_id. Use --session-id or IMPULSE_SESSION_ID");
+            return Ok(());
         }
     };
     match file {
@@ -998,6 +1002,22 @@ mod tests {
             ("debug", Commands::Debug),
             ("session-info", Commands::SessionInfo { id: "s".into() }),
             ("plugin-list", Commands::PluginList { json: true }),
+            (
+                "session-conflicts",
+                Commands::SessionConflicts {
+                    file: Some("a.rs".into()),
+                    session_id: Some("s".into()),
+                },
+            ),
+            (
+                "chat",
+                Commands::Chat {
+                    session_id: "s".into(),
+                    message: "hi".into(),
+                    inject_mode: None,
+                    inject_explain: false,
+                },
+            ),
         ] {
             assert!(
                 dispatch(command, tmp.path(), &client, None).await.is_err(),

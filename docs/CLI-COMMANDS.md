@@ -6,7 +6,8 @@
 > Direct mode: `impulse-rs <command>` (default, stateless)
 
 The **With `--daemon`** column distinguishes actual socket IPC from commands that still execute
-locally. `—` means the command exits with an error telling you to run it without `--daemon`.
+locally. `—` means the command exits with an error that says which mode to use instead: without
+`--daemon` in that column, with it in the **Direct** column.
 
 ## Command Matrix
 
@@ -110,7 +111,8 @@ With `--daemon`, a command that can't reach the daemon, or that the daemon refus
 on stderr and exits nonzero. The hook commands `session-start`, `track-write` and `track-tool` are
 the exception: they report the problem on stderr and still exit 0, so a daemon that is down never
 breaks the agent session that runs the hook. `session-end` keeps its own rule: an unknown session
-exits 0, and any other failure exits nonzero.
+exits 0, and any other failure exits nonzero. The generated hook configs run in direct mode, so they
+don't use the daemon at all.
 
 ### Governed launch routing
 
