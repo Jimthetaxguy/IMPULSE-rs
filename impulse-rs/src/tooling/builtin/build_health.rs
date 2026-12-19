@@ -532,7 +532,8 @@ fn scan_paths_param() -> ToolParam {
 }
 
 /// Builds the hygiene config from `params` and checks every effective path
-/// against `ctx`'s roots (`write` for tools that delete).
+/// against `ctx`'s roots: the read roots always, and the write roots as well
+/// when `write` is set (tools that delete).
 ///
 /// The executor only checks `FilePath` params, so it cannot authorize the
 /// comma-separated `scan_paths` value. This helper also handles the singular
@@ -559,10 +560,12 @@ fn parse_hygiene_config(
     let effective_paths = path_override
         .map(|path| vec![ctx.resolve_path(path)])
         .unwrap_or_else(|| config.scan_path_candidates());
-    if let Some(refused) = effective_paths
-        .into_iter()
-        .find(|path| !ctx.is_path_allowed(path, write))
-    {
+    // A cleanup tool scans before it deletes, so with `write` a path has to
+    // be in the read roots as well as the write roots, matching the
+    // executor's rule for tools that declare both capabilities.
+    if let Some(refused) = effective_paths.into_iter().find(|path| {
+        !(ctx.is_path_allowed(path, false) && (!write || ctx.is_path_allowed(path, true)))
+    }) {
         return Err(ToolError::PathNotAllowed(refused.display().to_string()));
     }
 
@@ -655,6 +658,47 @@ mod tests {
         assert!(
             matches!(result, Err(ToolError::PathNotAllowed(_))),
             "default cleanup paths outside the caller's write roots must be refused, got {result:?}"
+        );
+    }
+
+    /// Review of the executor's both-lists rule: `scan_paths` is checked
+    /// here, not by the executor, so it has to follow the same rule. A scan
+    /// path in the write roots but outside the read roots is refused.
+    #[tokio::test]
+    async fn test_cleanup_scan_paths_need_both_the_read_and_write_roots() {
+        let both = tempfile::tempdir().unwrap();
+        let write_only = tempfile::tempdir().unwrap();
+        let victim = fake_project(write_only.path());
+        let mut ctx = ToolContext::with_all_capabilities();
+        ctx.allowed_read_roots = vec![both.path().to_path_buf()];
+        ctx.allowed_write_roots = vec![both.path().to_path_buf(), write_only.path().to_path_buf()];
+        let scan = serde_json::json!({
+            "scan_paths": write_only.path().display().to_string(),
+            "dry_run": false,
+        });
+
+        for (name, result) in [
+            (
+                "sweep",
+                SweepTool.execute(scan.clone(), &ctx).await.map(|_| ()),
+            ),
+            (
+                "wipe",
+                WipeTool.execute(scan.clone(), &ctx).await.map(|_| ()),
+            ),
+            (
+                "clean_all",
+                CleanAllTool.execute(scan.clone(), &ctx).await.map(|_| ()),
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ToolError::PathNotAllowed(_))),
+                "{name} must refuse a scan path outside its read roots, got {result:?}"
+            );
+        }
+        assert!(
+            victim.join("target/debug/blob").exists(),
+            "nothing was deleted"
         );
     }
 
