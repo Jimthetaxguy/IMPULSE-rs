@@ -68,13 +68,10 @@ impl ToolExecutor {
             };
 
             let resolved = ctx.resolve_path(path_str);
-            let allowed = if needs_read && needs_write {
-                ctx.is_path_allowed(&resolved, false) || ctx.is_path_allowed(&resolved, true)
-            } else if needs_write {
-                ctx.is_path_allowed(&resolved, true)
-            } else {
-                ctx.is_path_allowed(&resolved, false)
-            };
+            // A tool that declares both capabilities may read and write any
+            // path it is given, so the path has to pass both checks.
+            let allowed = (!needs_read || ctx.is_path_allowed(&resolved, false))
+                && (!needs_write || ctx.is_path_allowed(&resolved, true));
 
             if !allowed {
                 return Err(ToolError::PathNotAllowed(resolved.display().to_string()));
@@ -334,6 +331,76 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::PathNotAllowed(_)));
+    }
+
+    /// Declares both file capabilities, like the sweep and wipe tools.
+    struct ReadWritePathTool;
+
+    #[async_trait]
+    impl DynamicTool for ReadWritePathTool {
+        fn id(&self) -> &str {
+            "read_write_path_tool"
+        }
+
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                params: vec![ToolParam {
+                    name: "path".into(),
+                    description: "Path read and then written".into(),
+                    param_type: ParamType::FilePath,
+                    required: true,
+                    default: None,
+                }],
+                ..PathTool.descriptor()
+            }
+        }
+
+        fn validate_params(&self, _params: &serde_json::Value) -> Result<(), ToolError> {
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolResult, ToolError> {
+            Ok(ToolResult::text("ok"))
+        }
+
+        fn required_capabilities(&self) -> Vec<Capability> {
+            vec![Capability::FileSystemRead, Capability::FileSystemWrite]
+        }
+    }
+
+    /// A tool that both reads and writes a path used to need only one of the
+    /// two root lists to admit it, so a path in the read roots alone could
+    /// reach a tool that writes it.
+    #[tokio::test]
+    async fn test_a_read_write_tool_needs_the_path_in_both_root_lists() {
+        let read_only = tempfile::tempdir().unwrap();
+        let write_only = tempfile::tempdir().unwrap();
+        let both = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            execution_origin: ExecutionOrigin::Test,
+            allowed_capabilities: [Capability::FileSystemRead, Capability::FileSystemWrite]
+                .into_iter()
+                .collect(),
+            allowed_read_roots: vec![read_only.path().into(), both.path().into()],
+            allowed_write_roots: vec![write_only.path().into(), both.path().into()],
+            ..ToolContext::default()
+        };
+        for refused in [read_only.path(), write_only.path()] {
+            let path = refused.join("f.txt");
+            let err =
+                ToolExecutor::execute(&ReadWritePathTool, serde_json::json!({"path": path}), &ctx)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err, ToolError::PathNotAllowed(_)), "{err:?}");
+        }
+        let path = both.path().join("f.txt");
+        ToolExecutor::execute(&ReadWritePathTool, serde_json::json!({"path": path}), &ctx)
+            .await
+            .expect("a path in both root lists is allowed");
     }
 
     #[tokio::test]
