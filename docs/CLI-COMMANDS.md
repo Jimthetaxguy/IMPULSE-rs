@@ -6,7 +6,8 @@
 > Direct mode: `impulse-rs <command>` (default, stateless)
 
 The **With `--daemon`** column distinguishes actual socket IPC from commands that still execute
-locally. `—` means the dispatcher prints a direct-mode instruction instead of running the command.
+locally. `—` means the command exits with an error that says which mode to use instead: without
+`--daemon` in that column, with it in the **Direct** column.
 
 ## Command Matrix
 
@@ -22,7 +23,7 @@ locally. `—` means the dispatcher prints a direct-mode instruction instead of 
 | `session-info` | Yes | IPC | Show details for a session (`<id>`) |
 | `session-conflicts` | Yes | IPC | Check cross-session file conflicts (`--file`, `--session-id`) |
 | `status` | Yes | IPC | Show daemon/control-plane status |
-| `debug` | Yes | IPC | Show internal state snapshot (sessions, tools, plugins, config) |
+| `debug` | — | IPC | Show internal state snapshot (sessions, tools, plugins, config) |
 | `conflict-history` | Yes | — | Show historical file conflict audit trail |
 | `chat` | Yes | IPC | Send a message to the LLM (`--session-id`, `--message`, `--inject-mode`) |
 | `genome` | Yes | — | Display genome (permanent decisions) |
@@ -105,6 +106,13 @@ locally. `—` means the dispatcher prints a direct-mode instruction instead of 
 
 Only entries marked **IPC** are routed through the Unix socket. Entries marked **Local** are accepted
 with the flag but execute in the client process; they do not acquire daemon state or semantics.
+
+With `--daemon`, a command that can't reach the daemon, or that the daemon refuses, prints the error
+on stderr and exits nonzero. The hook commands `session-start`, `track-write` and `track-tool` are
+the exception: they report the problem on stderr and still exit 0, so a daemon that is down never
+breaks the agent session that runs the hook. `session-end` keeps its own rule: an unknown session
+exits 0, and any other failure exits nonzero. The generated hook configs run in direct mode, so they
+don't use the daemon at all.
 
 ### Governed launch routing
 

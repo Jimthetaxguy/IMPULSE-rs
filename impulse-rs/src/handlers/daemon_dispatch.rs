@@ -78,42 +78,40 @@ pub async fn dispatch(
                 eprintln!("Error: No session_id. Use --session-id or IMPULSE_SESSION_ID");
             }
         }
-        Commands::ListSessions => match client.list_sessions().await {
-            Ok(sessions) => {
-                if sessions.is_empty() {
-                    println!("No active sessions");
-                } else {
-                    for s in sessions {
-                        println!("{}", format_session_line(&s));
-                    }
+        Commands::ListSessions => {
+            let sessions = client.list_sessions().await.map_err(daemon_failure)?;
+            if sessions.is_empty() {
+                println!("No active sessions");
+            } else {
+                for s in sessions {
+                    println!("{}", format_session_line(&s));
                 }
             }
-            Err(e) => eprintln!("Error: {}", e),
-        },
-        Commands::SessionInfo { id } => match client.get_session(id).await {
-            Ok(s) => print_json(&s).context("Failed to serialize session info")?,
-            Err(e) => eprintln!("Error: {}", e),
-        },
+        }
+        Commands::SessionInfo { id } => {
+            let s = client.get_session(id).await.map_err(daemon_failure)?;
+            print_json(&s).context("Failed to serialize session info")?;
+        }
         Commands::SessionConflicts { file, session_id } => {
             handle_session_conflicts(client, file, session_id)
                 .await
                 .context("Failed to handle session-conflicts daemon request")?;
         }
-        Commands::Status => match client.status().await {
-            Ok(s) => print_json(&s).context("Failed to serialize daemon status")?,
-            Err(e) => eprintln!("Error: {}", e),
-        },
-        Commands::Debug => match client.send(DaemonRequest::DebugSnapshot).await {
-            Ok(DaemonResponse::Ok { result }) => {
-                print_json(&result).context("Failed to serialize debug snapshot")?
-            }
-            Ok(DaemonResponse::Error { message }) => eprintln!("Error: {}", message),
-            Ok(_) => eprintln!("Unexpected response type"),
-            Err(e) => eprintln!("Error: {}", e),
-        },
+        Commands::Status => {
+            let s = client.status().await.map_err(daemon_failure)?;
+            print_json(&s).context("Failed to serialize daemon status")?;
+        }
+        Commands::Debug => {
+            let result = expect_ok(
+                client.send(DaemonRequest::DebugSnapshot).await,
+                "debug snapshot",
+            )?;
+            print_json(&result).context("Failed to serialize debug snapshot")?;
+        }
         Commands::ConflictHistory => {
-            // In daemon mode, conflict-history reads from local storage (no IPC needed)
-            println!("Conflict history reads from local .impulse/ — use direct mode.");
+            anyhow::bail!(
+                "conflict-history reads the local .impulse/ audit trail; run it without --daemon"
+            );
         }
         Commands::Chat {
             session_id,
@@ -136,9 +134,8 @@ pub async fn dispatch(
             }
         }
         Commands::Mcp { subcommand } => {
-            // Local: the MCP server never talks to the daemon, and on stdio
-            // its stdout must carry nothing but JSON-RPC, so the catch-all's
-            // "use direct mode" line would corrupt the session.
+            // Local: the MCP server never talks to the daemon, so it runs in
+            // this process exactly as in direct mode.
             let state = std::sync::Arc::new(
                 crate::state::State::new(impulse_dir.to_path_buf())
                     .context("Failed to initialize impulse state")?,
@@ -221,11 +218,34 @@ pub async fn dispatch(
         | Commands::SearchGenome { .. }
         | Commands::IndexMemory { .. }
         | Commands::RetrievalStatus { .. } => {
-            println!("Use direct mode (without --daemon) for retrieval commands");
+            anyhow::bail!("retrieval commands run in direct mode; run them without --daemon");
         }
-        _ => println!("Use direct mode (without --daemon) for this command"),
+        _ => anyhow::bail!("this command has no daemon mode; run it without --daemon"),
     }
     Ok(())
+}
+
+/// A daemon IPC call that failed (daemon not running, socket error). Outside
+/// the hook commands, which fail open, `--daemon` commands report it as an
+/// error so scripts and agents see a nonzero exit instead of a silent success.
+fn daemon_failure(err: impl std::fmt::Display) -> anyhow::Error {
+    // `{:#}` keeps the whole cause chain, so the OS error (no such socket,
+    // permission denied, timed out) reaches the caller.
+    anyhow::anyhow!("{err:#}")
+}
+
+/// The `result` of an `Ok` daemon response; an `Error` response, an
+/// unexpected response or a transport failure is an error naming `what`.
+fn expect_ok<E: std::fmt::Display>(
+    response: std::result::Result<DaemonResponse, E>,
+    what: &str,
+) -> Result<serde_json::Value> {
+    match response {
+        Ok(DaemonResponse::Ok { result }) => Ok(result),
+        Ok(DaemonResponse::Error { message }) => anyhow::bail!("{what} failed: {message}"),
+        Ok(_) => anyhow::bail!("{what}: unexpected response from the daemon"),
+        Err(e) => Err(daemon_failure(e)),
+    }
 }
 
 fn governed_coordinate(
@@ -733,6 +753,8 @@ async fn handle_session_conflicts(
     let sid = match get_session_id(session_id) {
         Some(s) => s,
         None => {
+            // Same as direct mode: a missing session id is a usage hint, not
+            // a daemon failure.
             eprintln!("Error: No session_id. Use --session-id or IMPULSE_SESSION_ID");
             return Ok(());
         }
@@ -747,7 +769,7 @@ async fn handle_session_conflicts(
                     println!("\u{2713} No conflicts detected");
                 }
             }
-            Err(e) => eprintln!("Error: {}", e),
+            Err(e) => return Err(daemon_failure(e)),
         },
         None => match client.list_sessions().await {
             Ok(sessions) => {
@@ -770,7 +792,7 @@ async fn handle_session_conflicts(
                     }
                 }
             }
-            Err(e) => eprintln!("Error: {}", e),
+            Err(e) => return Err(daemon_failure(e)),
         },
     }
     Ok(())
@@ -797,50 +819,44 @@ async fn handle_chat(
                 print_json(&result).context("Failed to serialize chat result")?;
             }
         }
-        Err(e) => eprintln!("Error: {}", e),
+        Err(e) => return Err(daemon_failure(e)),
     }
     Ok(())
 }
 
 async fn handle_plugin_list(client: &DaemonClient, json: bool) -> Result<()> {
-    match client.send(DaemonRequest::ListPlugins).await {
-        Ok(DaemonResponse::Ok { result }) => {
-            if json {
-                print_json(&result).context("Failed to serialize plugin list")?;
-            } else {
-                let providers = result
-                    .get("context_providers")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let actions = result
-                    .get("action_handlers")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                println!("Context Providers ({}):", providers.len());
-                for p in &providers {
-                    println!(
-                        "  {} v{} — {}",
-                        p.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                        p.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
-                        p.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                    );
-                }
-                println!("\nAction Handlers ({}):", actions.len());
-                for h in &actions {
-                    println!(
-                        "  {} v{} — {}",
-                        h.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                        h.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
-                        h.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                    );
-                }
-            }
+    let result = expect_ok(client.send(DaemonRequest::ListPlugins).await, "plugin list")?;
+    if json {
+        print_json(&result).context("Failed to serialize plugin list")?;
+    } else {
+        let providers = result
+            .get("context_providers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let actions = result
+            .get("action_handlers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        println!("Context Providers ({}):", providers.len());
+        for p in &providers {
+            println!(
+                "  {} v{} — {}",
+                p.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                p.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
+                p.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+            );
         }
-        Ok(DaemonResponse::Error { message }) => eprintln!("Error: {}", message),
-        Err(e) => eprintln!("Error: {}", e),
-        _ => eprintln!("Unexpected response"),
+        println!("\nAction Handlers ({}):", actions.len());
+        for h in &actions {
+            println!(
+                "  {} v{} — {}",
+                h.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                h.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
+                h.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+        }
     }
     Ok(())
 }
@@ -854,24 +870,18 @@ async fn handle_plugin_invoke(
     json: bool,
 ) -> Result<()> {
     let input = build_plugin_input(path, query, options);
-    match client
-        .send(DaemonRequest::InvokePlugin { name, input })
-        .await
-    {
-        Ok(DaemonResponse::Ok { result }) => {
-            if json {
-                print_json(&result).context("Failed to serialize plugin invoke result")?;
-            } else if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
-                println!("{}", content);
-            } else {
-                print_json(&result).context("Failed to serialize plugin invoke result")?;
-            }
-        }
-        Ok(DaemonResponse::Error { message }) => {
-            eprintln!("Plugin error: {}", message)
-        }
-        Err(e) => eprintln!("Plugin error: {}", e),
-        _ => eprintln!("Unexpected response"),
+    let result = expect_ok(
+        client
+            .send(DaemonRequest::InvokePlugin { name, input })
+            .await,
+        "plugin",
+    )?;
+    if json {
+        print_json(&result).context("Failed to serialize plugin invoke result")?;
+    } else if let Some(content) = result.get("content").and_then(|v| v.as_str()) {
+        println!("{}", content);
+    } else {
+        print_json(&result).context("Failed to serialize plugin invoke result")?;
     }
     Ok(())
 }
@@ -977,6 +987,84 @@ mod tests {
             format!("{err:#}").to_lowercase().contains("inject"),
             "{err:#}"
         );
+    }
+
+    /// Review of `--daemon` exit codes: with no daemon listening, commands
+    /// that need it printed "Error: ..." and exited 0, and commands with no
+    /// daemon mode printed a hint and exited 0. Both are errors now.
+    #[tokio::test]
+    async fn test_daemon_commands_fail_when_the_daemon_cannot_answer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let client = DaemonClient::new(tmp.path().join("no-daemon.sock"));
+        for (name, command) in [
+            ("status", Commands::Status),
+            ("list-sessions", Commands::ListSessions),
+            ("debug", Commands::Debug),
+            ("session-info", Commands::SessionInfo { id: "s".into() }),
+            ("plugin-list", Commands::PluginList { json: true }),
+            (
+                "session-conflicts",
+                Commands::SessionConflicts {
+                    file: Some("a.rs".into()),
+                    session_id: Some("s".into()),
+                },
+            ),
+            (
+                "chat",
+                Commands::Chat {
+                    session_id: "s".into(),
+                    message: "hi".into(),
+                    inject_mode: None,
+                    inject_explain: false,
+                },
+            ),
+        ] {
+            assert!(
+                dispatch(command, tmp.path(), &client, None).await.is_err(),
+                "{name} must fail with no daemon"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_commands_without_a_daemon_mode_are_errors_naming_direct_mode() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let client = DaemonClient::new(tmp.path().join("no-daemon.sock"));
+        for command in [Commands::ConflictHistory, Commands::Genome] {
+            let err = dispatch(command, tmp.path(), &client, None)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("without --daemon"), "{err:#}");
+        }
+    }
+
+    /// Hook commands stay fail-open: a hook must not break the agent's
+    /// session because the daemon is down.
+    #[tokio::test]
+    async fn test_hook_tracking_commands_stay_fail_open_without_a_daemon() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let client = DaemonClient::new(tmp.path().join("no-daemon.sock"));
+        for (name, command) in [
+            (
+                "track-write",
+                Commands::TrackWrite {
+                    file: "a.rs".into(),
+                    session_id: Some("s".into()),
+                },
+            ),
+            (
+                "track-tool",
+                Commands::TrackTool {
+                    tool: "Bash".into(),
+                    session_id: Some("s".into()),
+                },
+            ),
+        ] {
+            assert!(
+                dispatch(command, tmp.path(), &client, None).await.is_ok(),
+                "{name} must stay fail-open"
+            );
+        }
     }
 
     /// Parse plugin options string: valid JSON passes through, invalid wraps as `{"raw": ...}`.

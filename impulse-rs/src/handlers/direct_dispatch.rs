@@ -123,7 +123,9 @@ where
                 .context("Failed to handle status command")?;
         }
         Commands::Debug => {
-            println!("Debug snapshot requires daemon mode. Use: impulse-rs --daemon debug");
+            anyhow::bail!(
+                "debug reads the running daemon's state; run `impulse-rs --daemon debug`"
+            );
         }
         Commands::ConflictHistory => {
             handlers::session::handle_conflict_history(&state)
@@ -719,14 +721,14 @@ mod tests {
         );
     }
 
-    // ── Commands::Debug (prints hint, returns Ok) ─────────────────────────
+    // ── Commands::Debug (daemon only: an error naming --daemon) ──────────
 
     #[tokio::test]
-    async fn test_dispatch_debug_returns_ok() {
+    async fn test_dispatch_debug_without_daemon_is_an_error_naming_the_flag() {
         let tmp = TempDir::new().unwrap();
         let cli = cli_with(&tmp, Commands::Debug);
-        let result = dispatch(cli).await;
-        assert!(result.is_ok(), "Debug command should return Ok");
+        let err = dispatch(cli).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--daemon debug"), "{err:#}");
     }
 
     // ── Commands::ListProviders (pure output, no state needed) ────────────
