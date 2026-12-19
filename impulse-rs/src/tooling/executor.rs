@@ -403,6 +403,67 @@ mod tests {
             .expect("a path in both root lists is allowed");
     }
 
+    /// An empty root list means unrestricted, so only the other list limits
+    /// a read-write tool.
+    #[tokio::test]
+    async fn test_an_unrestricted_root_list_leaves_only_the_other_check() {
+        let read_root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            execution_origin: ExecutionOrigin::Test,
+            allowed_capabilities: [Capability::FileSystemRead, Capability::FileSystemWrite]
+                .into_iter()
+                .collect(),
+            allowed_read_roots: vec![read_root.path().into()],
+            allowed_write_roots: vec![],
+            ..ToolContext::default()
+        };
+        ToolExecutor::execute(
+            &ReadWritePathTool,
+            serde_json::json!({"path": read_root.path().join("f.txt")}),
+            &ctx,
+        )
+        .await
+        .expect("inside the read roots, with writes unrestricted");
+        let err = ToolExecutor::execute(
+            &ReadWritePathTool,
+            serde_json::json!({"path": elsewhere.path().join("f.txt")}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::PathNotAllowed(_)), "{err:?}");
+    }
+
+    /// The write check doesn't refuse a raw `.impulse/config.json`; only the
+    /// read check does, for MCP and voice. Requiring both keeps a read-write
+    /// tool from reaching it through the write roots.
+    #[tokio::test]
+    async fn test_a_read_write_tool_cannot_reach_a_raw_config_for_a_remote_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let impulse_dir = root.path().join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        let ctx = ToolContext {
+            execution_origin: ExecutionOrigin::Mcp,
+            impulse_dir: impulse_dir.clone(),
+            project_impulse_dir: impulse_dir.clone(),
+            allowed_capabilities: [Capability::FileSystemRead, Capability::FileSystemWrite]
+                .into_iter()
+                .collect(),
+            allowed_read_roots: vec![root.path().into()],
+            allowed_write_roots: vec![impulse_dir.clone()],
+            ..ToolContext::default()
+        };
+        let err = ToolExecutor::execute(
+            &ReadWritePathTool,
+            serde_json::json!({"path": impulse_dir.join("config.json")}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ToolError::PathNotAllowed(_)), "{err:?}");
+    }
+
     #[tokio::test]
     async fn test_timeout_enforced() {
         let ctx = ToolContext {

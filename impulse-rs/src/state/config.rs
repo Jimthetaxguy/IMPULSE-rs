@@ -192,7 +192,8 @@ pub struct Config {
     pub tool_execution_max_artifacts: usize,
     /// Allowed roots for read-capable tools
     pub tool_execution_allowed_read_roots: Vec<String>,
-    /// Allowed roots for write-capable tools
+    /// Allowed roots for write-capable tools. A tool that both reads and
+    /// writes a path (sweep, wipe, clean_all) needs it in the read roots too.
     pub tool_execution_allowed_write_roots: Vec<String>,
     /// External tool manifest directory
     pub external_tools_dir: String,
