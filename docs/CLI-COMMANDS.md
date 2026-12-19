@@ -68,7 +68,7 @@ locally. `—` means the dispatcher prints a direct-mode instruction instead of 
 | `tooling-schema` | Yes | — | Export tool schemas for agent discovery (`--format`) |
 | `tooling-validate` | Yes | — | Validate manifest-defined tools (`--json`) |
 | `tooling-reload` | Yes | — | Reload runtime tooling (`--json`) |
-| `mcp serve` | Yes | — | Serve the tool registry as an MCP server (`--transport stdio\|tcp`, `--port`); see [MCP Server](#mcp-server) |
+| `mcp serve` | Yes | Local | Serve the tool registry as an MCP server (`--transport stdio\|tcp`, `--port`); see [MCP Server](#mcp-server) |
 | `agent-configure` | Yes | — | Configure Impulse Agent (`--provider`, `--model`, `--harness`); the API key comes from the environment (`--api-key` is refused because config.json never stores it) |
 | `agent-status` | Yes | — | Show agent status (`--json`) |
 | `agent-query` | Yes | — | Query the agent (`--prompt`, `--json`) |
