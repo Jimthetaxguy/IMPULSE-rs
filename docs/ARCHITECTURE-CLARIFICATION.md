@@ -1,6 +1,6 @@
 # Control-Plane Architecture Boundaries
 
-- **Updated:** 2026-10-03
+- **Updated:** 2026-12-20
 - **Status:** Active boundary map
 - **North star:** [`../VISION.md`](../VISION.md)
 - **Canonical product contract:** [`spec/RUST-CANONICAL-CONTRACT.md`](spec/RUST-CANONICAL-CONTRACT.md)
@@ -66,7 +66,7 @@ generalized role composition, a common runtime-adapter contract, or dynamic capa
 | Ion verification harness contract | `impulse-rs/impulse-ion/src/{lib,pi_adapter}.rs` | Transport-neutral verify/review/summarize contract and external adapter | Live; separate from the interactive Ion runtime |
 | Dynamic tools | `impulse-rs/src/tooling/`, `impulse-rs/src/mcp/` | Typed schemas, deny-by-default capabilities, validation, execution, audit | Live |
 | Desktop MCP tools | `impulse-rs/impulse-desktop/src/mcp.rs` | Agent spawn/write, memory search, project context, staged injection/review | Live; exposure differs from native Ion tools |
-| Memory/context | `impulse-rs/src/{state,memory,retrieval,injection,stewardship}/` | Project-scoped persistence, deterministic pending accepted-run candidates, FTS5/semantic retrieval, review-first injection, context health | Live; candidate promotion/dismissal is not implemented |
+| Memory/context | `impulse-rs/src/{state,memory,retrieval,injection,stewardship}/` | Project-scoped persistence, deterministic pending accepted-run candidates, FTS5/semantic retrieval, review-first injection, context health | Live; operator-class candidate promotion/dismissal per ADR-0020 |
 | Credentials | `impulse-rs/src/credentials/` | Provider abstraction for Keychain, socket, CLI proxy, env, and session memory | Live; per-role credential grants are not generalized |
 | Artifacts/evidence | governed/candidate types and `ArtifactEnvelope` in `impulse-ops`, daemon governed/artifact handlers, `impulse-rs/src/governed_producers.rs` | Separate claims, daemon-observed profiled evidence, strict Supervisor verdicts, operator decisions, deterministic pending memory candidates, and provenance-bearing outputs | Live first producer profile + review-only candidate foundation |
 | Agent messaging/handoffs | `impulse-rs/src/{delegation,orchestration}/`, daemon delegation contracts | Delegations, handoff artifacts, and routing logs | Live partial; no unified typed message bus |
@@ -195,7 +195,9 @@ runtime integration, concrete schemas, and candidate prioritization require a la
 
 ## Direction that is not implemented yet
 
-The next architecture ADR must settle these together:
+The next architecture ADR must settle these together. A draft that does is
+[ADR-0025](decisions/0025-control-plane-identity-adapters-and-routing.md); until it is accepted, the
+list below stands:
 
 1. The remaining hierarchy and identifiers for project, workspace, role, runtime, instance,
    session, and pane, plus stable project identity and governed-task reassignment/resume.

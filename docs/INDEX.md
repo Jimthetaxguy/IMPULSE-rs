@@ -104,6 +104,10 @@ in `VISION.md` are resolved.
 | [0019](decisions/0019-builder-staged-worktree-world-scope.md) | Builder staged-worktree world scope | Proposed | Declared world scope, a disposable staged Builder worktree, fast-forward-only promotion after acceptance, and the governed Builder loop binding |
 | [0020](decisions/0020-scoped-memory-promotion-and-dismissal.md) | Scoped memory promotion and dismissal | Proposed | Operator-class promote/dismiss, an append-only hash-chained memory log, a separate regenerated GENOME projection, and promoted-only retrieval indexing |
 | [0021](decisions/0021-monty-sandbox-for-calculator-and-python-exec.md) | Monty sandbox for calculator and python_exec | Proposed | In-process Monty interpreter replaces `python3 -c` for the Python tool surfaces; no filesystem, network, or process access; typed fault classes; crash isolation via `monty-pool` deferred |
+| [0022](decisions/0022-typed-model-endpoints.md) | Typed model endpoints | Proposed | Typed protocol endpoints in named config profiles selected per role (ion, photon, orchestrator) |
+| [0023](decisions/0023-sqlite-blackboard-off-context-state.md) | SQLite blackboard for off-context agent state | Proposed | Large tool results go to `.impulse/blackboard.db` and the model pages them by reference |
+| [0024](decisions/0024-orchestration-hierarchy.md) | Orchestration hierarchy | Proposed | Super and workspace orchestrators delegate to workers; only `AgentReport`s go up and `Brief`s go down |
+| [0025](decisions/0025-control-plane-identity-adapters-and-routing.md) | Control-plane identity, runtime adapters, capabilities, routing, and grants | Proposed | Draft settling the boundary map's eight open directions together |
 
 See [decisions/README.md](decisions/README.md) for full decision log.
 
