@@ -25,11 +25,12 @@ by rule; the questions that need an owner's call are listed under **Decisions fo
 
 The architecture boundary map lists eight directions that are not implemented and must be decided
 in one ADR, so that identities, adapters, capabilities, routing, and grants agree with each other.
-Two of the eight have since been built, which narrows this ADR:
+Parts of the eight have since been built, which narrows this ADR:
 
-- **Crash-safe producer replay is built.** `src/state/producer_reservation.rs` keeps a digest-checked
-  reservation journal (`PRODUCER_RESERVATIONS.json`, schema v2), and daemon startup reconciles open
-  reservations to `NeedsRerun` with a task event.
+- **Interrupted producers are recorded and recoverable.** `src/state/producer_reservation.rs` keeps a
+  digest-checked reservation journal (`PRODUCER_RESERVATIONS.json`, schema v2), and daemon startup
+  reconciles open reservations to `NeedsRerun` with a task event, so an interruption is visible and
+  the producer can be run again. It does not make a producer run exactly once.
 - **Candidate promotion and dismissal are built.** ADR-0020 is implemented: operator-class
   `DecideMemoryCandidate`, the append-only `MEMORY.jsonl`, the regenerated `GENOME_PROJECTION.md`, the
   `memory-review` CLI, and the cockpit buttons.
@@ -44,8 +45,9 @@ What remains is weaker than it should be in five places:
 
 1. **Identity.** A project id is the sanitized folder name of its root
    (`governed_project_id_for_storage`, `project_summary`). Renaming the folder changes the id, and
-   two repositories with the same folder name collide. Only `GovernedTaskId` and `AgentRoleId` are
-   validated types; project, workspace, session, runtime instance, and pane ids are plain strings or
+   two repositories with the same folder name collide. Of the identities in the boundary map's table, only
+   tasks (`GovernedTaskId`) and roles (`AgentRoleId`) have validated types, and runtime kinds have
+   `AgentPlatformId`; project, workspace, session, runtime instance, and pane ids are plain strings or
    absent. ADR-0011 keeps a task's assignment immutable and leaves resume and reassignment open.
 2. **Adapters.** There is no runtime-adapter contract. Launch, input, resize, output, and exit are
    spread across `TerminalBridge`, `DesktopRuntime::spawn_agent`, the CLI harness calls, and Ion
@@ -68,22 +70,27 @@ What remains is weaker than it should be in five places:
 1. **A project has a stable id that does not come from its path.** On `impulse-rs init`, or the first
    daemon start for a project without one, Impulse mints a UUIDv7 `ProjectId` and writes it to
    `.impulse/project.json` with the human label (the folder name). Moving or renaming the folder keeps
-   the id. The folder-name id becomes a recorded legacy alias: existing records stay readable under it,
-   and new records are written under the `ProjectId`.
+   the id. The folder-name id becomes a recorded legacy alias. Requests may name the project by either
+   value, reads match records stored under either one (including the `project_id` already inside
+   memory records), and new records are written under the `ProjectId`. Existing data is not rewritten.
 2. **Ids are typed and nest in one chain.** `impulse-ops` gains validated newtypes `ProjectId`,
    `WorkspaceId`, `SessionId`, `RuntimeInstanceId`, and `PaneId`, alongside `GovernedTaskId` and
-   `AgentRoleId`. The containment chain is: a **project** has one or more **workspaces** (filesystem
-   roots, such as the main checkout and its staged worktrees); a **runtime instance** runs one role in
-   one workspace; a **session** is a bounded history of one instance; a **pane** attaches to an
-   instance for viewing and input. A `WorkspaceId` is derived from the `ProjectId` and the canonical
-   root, so the same root in the same project always has the same id. The identity table in the
+   `AgentRoleId`, and the runtime kind keeps `AgentPlatformId`. The containment chain is: a **project**
+   has one or more **workspaces** (filesystem roots, such as the main checkout and its staged
+   worktrees); a **runtime instance** runs one runtime kind in one role in one workspace; a **session**
+   is a bounded history of one instance; a **pane** attaches to an instance for viewing and input. A
+   `WorkspaceId` is minted when a root is registered with the project and kept in the project's
+   workspace registry under `.impulse/`, so moving a root keeps its id once the registry entry is
+   updated, and workspace-scoped records are not orphaned. The identity table in the
    boundary map stays true: none of these is interchangeable, and a pane is never an authorization
    boundary.
 3. **Resume and reassignment create a new task linked to the old one.** A governed task's assignment
    stays immutable (ADR-0011). To resume on another runtime, or to reassign, the daemon creates a new
    `GovernedTaskRun` that records `continues: GovernedTaskId`, carries the same acceptance criteria,
-   and starts without the old task's evidence. The old task ends in a new terminal review state, `superseded`. History is never
-   rewritten, and each task's evidence still describes exactly one assignment.
+   and starts without the old task's evidence. The old task must already be terminal (accepted,
+   rejected, or escalated) or have had its runtime cancelled by the operator; it gains a `superseded_by` event rather than a
+   new state. History is never rewritten, and each task's evidence still describes exactly one
+   assignment. This amends ADR-0011's "later revisioned contract" for resume and reassignment.
 
 ### Runtime adapters (open direction 2)
 
@@ -93,8 +100,8 @@ What remains is weaker than it should be in five places:
    `terminate` (graceful, then forced after a deadline). `status` is derived from `observe`.
 5. **Everything else is optional and declared.** `resume`, hook installation, MCP attachment, and a
    structured turn API are optional operations an adapter declares in its descriptor. Impulse may
-   emulate an optional operation, but an emulated operation is reported as `Mediated`, never
-   `Structural`, matching how `filesystem.scoped` is reported (ADR-0019). External CLIs (Claude Code,
+   emulate an optional operation, but a capability that depends on an emulated operation is reported
+   to the compatibility preflight as `Mediated`, never `Structural`, matching how `filesystem.scoped` is reported (ADR-0019). External CLIs (Claude Code,
    Codex, Gemini) are PTY adapters. Ion is an adapter too, with a native implementation, so the
    cockpit and the daemon treat every runtime the same way.
 
@@ -105,13 +112,15 @@ What remains is weaker than it should be in five places:
 7. **Launches record capability evidence.** At launch, an adapter may probe the runtime (version,
    flags, available hooks) and the daemon records the result as evidence with a timestamp. Evidence
    can confirm or **lower** the registry level, never raise it. A probe that fails, or that the
-   adapter cannot run, lowers nothing but is recorded as absent evidence.
-8. **Evidence goes stale on change, and a downgrade pauses work.** Evidence is fresh for one launch.
+   adapter cannot run, lowers nothing but is recorded as absent evidence. This amends ADR-0010 rule 3,
+   which named probes as an excluded source: a probe is still not a source of trust, only of evidence
+   that can reduce it.
+8. **Evidence goes stale on change, and a downgrade stops work.** Evidence is fresh for one launch.
    The daemon re-evaluates when the runtime's binary version changes between launches, and, for
    adapters that can report it, mid-run. If a re-evaluation lowers a capability a governed task
-   depends on, the task moves to the existing `escalated` review state with an event naming the
-   lowered capability, and the instance is paused, not killed, so the operator decides what happens
-   next.
+   depends on, the daemon stops the instance with `terminate` and moves the task to the existing
+   `escalated` review state with an event naming the lowered capability. Continuing the work is a
+   linked task under rule 3, which the operator starts.
 
 ### Routing and isolation (open direction 4)
 
@@ -127,6 +136,10 @@ What remains is weaker than it should be in five places:
     governed tasks are partitioned by `ProjectId`. Moving anything between projects is an
     operator-class copy that records both ids. ADR-0020's `workspace` scope becomes usable once
     `WorkspaceId` exists; its `global` scope stays refused until this rule's operator copy is built.
+    The super orchestrator (ADR-0024) is the one per-user component above projects. It talks to each
+    project's daemon as a separate client and addresses every envelope inside that daemon's project,
+    so no envelope crosses projects. Reading reports from several projects is allowed; writing one
+    project's content into another project's stores is the operator-class copy above.
 
 ### Role grants (open direction 5)
 
@@ -145,23 +158,27 @@ What remains is weaker than it should be in five places:
 ### Protocol (open direction 6)
 
 15. **Reservations are decided as built.** The producer reservation journal and its startup
-    reconciliation are the crash-safe replay mechanism. This ADR records them and changes nothing.
-16. **Refusals are typed.** A new `DaemonResponse::Refused { code, message, current_revision }`
-    replaces `Error { message }` for known refusals, with codes `RevisionConflict`, `Unauthorized`,
+    reconciliation are how an interrupted producer is detected and run again. This ADR records them
+    and changes nothing; exactly-once production is not a goal.
+16. **Refusals are typed.** A new `Refused { code, message, current_revision }` response variant, in
+    the daemon's `DaemonResponse` and the shared `WorkbenchDaemonResponse` wire type, replaces
+    `Error { message }` for known refusals, with codes `RevisionConflict`, `Unauthorized`,
     `ProjectMismatch`, `NotFound`, and `InvalidRequest`; `Busy` keeps its existing typed response. This
     is an additive protocol version: a client on an older version still receives `Error` with the same
     message.
-17. **Listings page with a cursor.** `ListGovernedTasks` and other unbounded listings take a limit
+17. **Listings page with a cursor.** `ListGovernedTasks`, receipt and event listings, and other
+    unbounded listings take a limit
     (default 50, at most 200, matching the blackboard reads) and return an opaque cursor ordered by
     creation time and id.
 18. **Finished tasks are archived, not deleted.** A task in a terminal state older than a configured
     age moves to an append-only archive under `.impulse/`, where it stays readable and becomes
-    immutable. The default keeps everything in the live store, so archiving is opt-in.
+    immutable. Listings include archived tasks only when asked (`include_archived`), and a read by id
+    finds either. The default keeps everything in the live store, so archiving is opt-in.
 19. **Same-user hardening is a deployment profile.** The default profile keeps ADR-0018's stated
     limit: a structural boundary, not a cryptographic one against a process running as the same user.
     A `shared-host` profile, for machines where untrusted code runs as the operator's user, requires a
-    per-class socket for operator actions. Which mechanism that profile uses is left to the ADR that
-    builds it.
+    separation that process cannot cross, such as a separate user or an OS sandbox for agents. Which
+    mechanism is left to the ADR that builds the profile.
 
 ### Proofs and memory (open directions 7 and 8)
 
@@ -170,10 +187,11 @@ What remains is weaker than it should be in five places:
     mode, against a loopback model endpoint, and must reach acceptance with exactly one staged
     candidate. A run against a live model stays opt-in with a spend cap, like the existing live smoke
     test, and never runs in CI.
-21. **The Supervisor stays API-only.** ADR-0012 holds: review runs on the daemon's configured API
+21. **The Supervisor half of the proof stays API-only.** ADR-0012 holds, and this settles the
+    Supervisor side of open direction 7: review runs on the daemon's configured API
     agent, and a generic harness Supervisor still fails closed. A launched Supervisor runtime needs its
     own ADR.
-22. **Promotion and dismissal stay as ADR-0020 decided.** This ADR adds only the scope rule in rule 11.
+22. **Promotion and dismissal stay as built under ADR-0020.** This ADR adds only the scope rule in rule 11.
     Semantic deduplication and correction of promoted records remain out of scope.
 
 ### Documentation
@@ -196,7 +214,6 @@ option first.
 - **Rule 3, how a resumed task relates to the old one.** A new linked task (recommended: each task's
   evidence keeps describing one assignment), or a revision of the same task (one id, but evidence
   from two assignments in one record).
-- **Rule 18, retention.** Keep everything by default (recommended), or archive after a set age.
 - **Rule 19, whether the `shared-host` profile is needed at all** on the machines Impulse targets.
 
 ## Consequences
