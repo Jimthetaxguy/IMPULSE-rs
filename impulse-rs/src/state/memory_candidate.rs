@@ -28,6 +28,7 @@ use super::memory_record::{
     carry_status_forward, derive_promoted_record, read_index_marker, render_projection,
     write_projection, LedgerOrigin, MemoryLog, MemoryLogHead,
 };
+use super::stored_state_error::StoredStateError;
 use super::State;
 use crate::storage::Storage;
 
@@ -123,7 +124,14 @@ impl Default for MemoryCandidateLedger {
 }
 
 impl MemoryCandidateLedger {
+    /// Read and re-validate the ledger on disk, marking any failure as a
+    /// [`StoredStateError`] so a bad stored record is never reported as the
+    /// requesting caller's mistake (ADR-0025 rule 16).
     fn load(storage: &Storage) -> Result<Self> {
+        Self::load_unmarked(storage).map_err(StoredStateError::wrap)
+    }
+
+    fn load_unmarked(storage: &Storage) -> Result<Self> {
         let mut ledger: Self = storage
             .read_json(MEMORY_CANDIDATES_FILE)
             .context("Failed to read accepted-run memory candidate ledger")?;
@@ -899,11 +907,14 @@ impl State {
 fn expected_accepted_run_candidates(
     tasks: &[GovernedTaskRun],
 ) -> Result<BTreeMap<MemoryCandidateId, AcceptedRunMemoryCandidate>> {
+    // Derived from stored tasks only, so a failure is a stored-state failure,
+    // never the requesting caller's mistake.
     Ok(tasks
         .iter()
         .filter(|task| task.is_accepted())
         .map(derive_accepted_run_memory_candidate)
-        .collect::<Result<Vec<_>>>()?
+        .collect::<Result<Vec<_>>>()
+        .map_err(StoredStateError::wrap)?
         .into_iter()
         .map(|candidate| (candidate.id.clone(), candidate))
         .collect())

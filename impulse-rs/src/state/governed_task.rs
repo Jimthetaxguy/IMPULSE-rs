@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::project_identity::AcceptedProjectIds;
+use super::stored_state_error::StoredStateError;
 use super::State;
 use crate::loop_contract::{
     canonical_json, LoopContract, LoopObservation, LoopReport, LoopTermination, LoopTrip,
@@ -138,7 +139,16 @@ pub(super) fn governed_tasks_on_disk(storage: &Storage) -> Result<Vec<GovernedTa
 }
 
 impl GovernedTaskLedger {
+    /// Read and re-validate the ledger on disk. Any failure is marked as a
+    /// [`StoredStateError`]: the stored records are re-checked with the same
+    /// validators a request goes through, and a bad record must not be
+    /// reported to whichever caller happened to trigger the load as that
+    /// caller's mistake (ADR-0025 rule 16).
     fn load(storage: &Storage) -> Result<Self> {
+        Self::load_unmarked(storage).map_err(StoredStateError::wrap)
+    }
+
+    fn load_unmarked(storage: &Storage) -> Result<Self> {
         let ledger: Self = storage
             .read_json(GOVERNED_TASKS_FILE)
             .context("Failed to read governed task ledger")?;

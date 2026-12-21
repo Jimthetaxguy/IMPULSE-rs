@@ -17,12 +17,56 @@ use impulse_ops::refusal::{Refusal, RefusalCode, RefusalError};
 use impulse_ops::task_listing::TaskPageError;
 
 use super::actor_provenance::ActorProvenanceError;
-use crate::state::{GovernedTaskStateError, MemoryCandidateDecisionError};
+use crate::state::{GovernedTaskStateError, MemoryCandidateDecisionError, StoredStateError};
 use crate::validate::ValidationError;
 
+/// Marks a governed-task receipt the ledger refused *after* the producer's
+/// side effect ran (a promotion, verification run or Supervisor turn).
+///
+/// The ledger's refusal there can be a `RevisionConflict` (the task moved while
+/// the effect ran), but answering it with a `RevisionConflict` refusal would
+/// tell the client to re-read and retry, and a retry under a fresh request id
+/// reruns the side effect. The effect's outcome is unknown, not refused: the
+/// reservation journal closes it as needs-rerun, and only a replay of the same
+/// request id is safe. So nothing below this marker is a refusal. The pre-check
+/// ([`super::handlers::require_producer_request_state`]) raises its
+/// `RevisionConflict` before anything runs and is not marked, so a stale
+/// producer request is still refused as a revision conflict.
+///
+/// Transparent: `Display`, `{:#}` and `source()` are the wrapped error's.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub(crate) struct ReceiptRefusedAfterEffect(anyhow::Error);
+
+impl ReceiptRefusedAfterEffect {
+    pub(crate) fn wrap(error: anyhow::Error) -> anyhow::Error {
+        if error.is::<Self>() {
+            return error;
+        }
+        anyhow::Error::new(Self(error))
+    }
+}
+
 /// The first known refusal in `error`'s chain, outermost first.
+///
+/// The walk stops at a [`StoredStateError`]: what lies below it failed while
+/// loading or re-validating state already on disk, so even a type that would
+/// otherwise mean a caller mistake (a foreign project id or an invalid
+/// registration in a stored record) is the daemon's problem, not the caller's,
+/// and the response carries no refusal. It stops at a
+/// [`ReceiptRefusedAfterEffect`] for the same reason: see there.
 pub(crate) fn refusal_of(error: &anyhow::Error) -> Option<Refusal> {
-    error.chain().find_map(refusal_of_cause)
+    for cause in error.chain() {
+        if cause.downcast_ref::<StoredStateError>().is_some()
+            || cause.downcast_ref::<ReceiptRefusedAfterEffect>().is_some()
+        {
+            return None;
+        }
+        if let Some(refusal) = refusal_of_cause(cause) {
+            return Some(refusal);
+        }
+    }
+    None
 }
 
 /// The refusal one error in a chain stands for, if any.
@@ -81,7 +125,15 @@ fn memory_decision_refusal(error: &MemoryCandidateDecisionError) -> Option<Refus
         MemoryCandidateDecisionError::ProjectMismatch { .. } => {
             Some(Refusal::new(RefusalCode::ProjectMismatch))
         }
-        _ => None,
+        // Not one of rule 16's codes: a reused request id or a terminal
+        // decision cannot be fixed by retrying, and a superseded candidate or
+        // an unfinished log append depends on state the code alone does not
+        // describe. They stay plain errors with their messages.
+        MemoryCandidateDecisionError::IdempotencyPayloadConflict { .. }
+        | MemoryCandidateDecisionError::AlreadyDecided { .. }
+        | MemoryCandidateDecisionError::SupersededCandidate { .. }
+        | MemoryCandidateDecisionError::InterruptedDecision { .. }
+        | MemoryCandidateDecisionError::ForeignUncommittedTail { .. } => None,
     }
 }
 
@@ -89,13 +141,15 @@ fn actor_provenance_refusal(error: &ActorProvenanceError) -> Option<Refusal> {
     match error {
         ActorProvenanceError::OperatorClassRequired { .. }
         | ActorProvenanceError::PeerUidMismatch { .. }
-        | ActorProvenanceError::PeerCredentialsUnavailable
         | ActorProvenanceError::CapabilityRejected => Some(Refusal::new(RefusalCode::Unauthorized)),
         ActorProvenanceError::MalformedCapability => {
             Some(Refusal::new(RefusalCode::InvalidRequest))
         }
-        // The daemon could not mint a capability: its fault, not the caller's.
-        ActorProvenanceError::CapabilityUnavailable => None,
+        // The daemon could not mint a capability, or the platform could not
+        // report the peer's credentials: a failure on the daemon's side, not
+        // an authorization decision about the caller.
+        ActorProvenanceError::CapabilityUnavailable
+        | ActorProvenanceError::PeerCredentialsUnavailable => None,
     }
 }
 
@@ -115,12 +169,37 @@ mod tests {
     }
 
     #[test]
+    fn nothing_below_a_stored_state_failure_is_a_refusal() {
+        let stored = Err::<(), _>(anyhow::Error::from(
+            GovernedTaskStateError::ProjectMismatch {
+                expected: "`a`".into(),
+                received: "b".into(),
+            },
+        ))
+        .context("Invalid stored governed task")
+        .unwrap_err();
+        let message = format!("{stored:#}");
+        let error = Err::<(), _>(StoredStateError::wrap(stored))
+            .context("Failed to record a memory decision")
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("Failed to record a memory decision: {message}")
+        );
+        assert_eq!(refusal_of(&error), None);
+    }
+
+    #[test]
     fn an_unrecognized_error_has_no_refusal() {
         let error = anyhow::anyhow!("disk full");
         assert_eq!(refusal_of(&error), None);
         let error = anyhow::Error::from(GovernedTaskStateError::InvalidTransition(
             "nope".to_string(),
         ));
+        assert_eq!(refusal_of(&error), None);
+        // The platform could not report the peer's credentials: not an
+        // authorization decision about the caller.
+        let error = anyhow::Error::from(ActorProvenanceError::PeerCredentialsUnavailable);
         assert_eq!(refusal_of(&error), None);
     }
 
@@ -482,6 +561,102 @@ mod through_the_dispatcher {
             super::refusal_of(&error),
             Some(Refusal::revision_conflict(task.revision))
         );
+    }
+
+    /// A request that is fine but trips over a bad record already on disk
+    /// (here: the governed task ledger a memory decision re-reads) is the
+    /// daemon's failure. The stored record's foreign project id or invalid
+    /// registration fails with the same types a bad request would, but the
+    /// response must not tell the caller it sent the wrong project or a
+    /// malformed request.
+    #[tokio::test]
+    async fn a_bad_stored_record_is_never_a_caller_refusal() {
+        for (field, value, expected_text) in [
+            ("project_id", "someone-else", "someone-else"),
+            ("task", "   ", "task"),
+        ] {
+            let (_root, state) = state();
+            let task = register(&state, "stored");
+            let path = state.storage().path("GOVERNED_TASKS.json");
+            let mut ledger: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            ledger["tasks"][task.id.as_str()][field] = serde_json::json!(value);
+            std::fs::write(&path, serde_json::to_vec_pretty(&ledger).unwrap()).unwrap();
+
+            let revision = state
+                .memory_candidate_review_snapshot("impulse-test")
+                .unwrap()
+                .ledger_revision;
+            let (message, refusal) = refused(
+                dispatch(
+                    &state,
+                    memory_decision("impulse-test", "candidate-x", revision),
+                    ConnectionClass::Operator,
+                )
+                .await,
+            );
+            assert!(message.contains(expected_text), "{field}: {message}");
+            assert_eq!(refusal, None, "{field}: {message}");
+        }
+    }
+
+    /// A producer's receipt refused as a revision conflict after its side
+    /// effect ran carries no refusal: re-reading and retrying would rerun the
+    /// effect. The message is unchanged, and the reservation is closed as
+    /// needs-rerun so a replay of the same request id is still recognized.
+    #[tokio::test]
+    async fn a_receipt_conflict_after_the_side_effect_ran_is_not_a_refusal() {
+        let (_root, state) = state();
+        let task = register(&state, "after-effect");
+        let stale = task.revision;
+        let request_id = GovernedRequestId::try_new("verify-after-effect").unwrap();
+        let effect_state = Arc::clone(&state);
+        let task_id = task.id.clone();
+        let error = crate::daemon::governed_wiring::reserved_producer(
+            &state,
+            &task.id,
+            stale,
+            &request_id,
+            crate::state::ProducerKind::Verification,
+            || async move {
+                // The "side effect": the task moves on while it runs.
+                effect_state
+                    .mutate_governed_task(
+                        match mark_running(
+                            "impulse-test",
+                            task_id.as_str(),
+                            "concurrent-move",
+                            stale,
+                        ) {
+                            DaemonRequest::MutateGovernedTask { request } => request,
+                            _ => unreachable!(),
+                        },
+                    )
+                    .unwrap();
+                match mark_running("impulse-test", task_id.as_str(), "receipt", stale) {
+                    DaemonRequest::MutateGovernedTask { request } => Ok(request),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "governed task revision conflict: expected {stale}, current {}",
+                stale + 1
+            )
+        );
+        assert_eq!(super::refusal_of(&error), None);
+        assert!(state
+            .pending_rerun_reason(
+                &task.id,
+                crate::state::ProducerKind::Verification,
+                &request_id
+            )
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

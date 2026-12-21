@@ -92,6 +92,43 @@ impl Refusal {
     }
 }
 
+/// Read an `Error` response's optional `refusal` field without ever failing.
+///
+/// The refusal is a hint on top of the message, so a malformed one must not
+/// make the whole `Error` unreadable (a client would then lose the message
+/// too). Anything that is not an object reads as no refusal. An object whose
+/// `code` is missing or not a string keeps a refusal with
+/// [`RefusalCode::Unrecognized`]; a `current_revision` that is not a
+/// non-negative integer reads as absent.
+///
+/// Use as `#[serde(default, deserialize_with = "...")]`.
+pub fn deserialize_lenient_refusal<'de, D>(deserializer: D) -> Result<Option<Refusal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(lenient_refusal(&value))
+}
+
+fn lenient_refusal(value: &serde_json::Value) -> Option<Refusal> {
+    let object = value.as_object()?;
+    let code = object
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .map(|code| {
+            serde_json::from_value(serde_json::Value::String(code.to_string()))
+                .unwrap_or(RefusalCode::Unrecognized)
+        })
+        .unwrap_or(RefusalCode::Unrecognized);
+    let current_revision = object
+        .get("current_revision")
+        .and_then(serde_json::Value::as_u64);
+    Some(Refusal {
+        code,
+        current_revision,
+    })
+}
+
 /// An error that is a known refusal: its `Display` is exactly the message, and
 /// [`RefusalError::refusal`] is the code a caller can match on.
 ///
@@ -176,6 +213,54 @@ mod tests {
         .expect("a newer daemon's refusal still parses");
         assert_eq!(refusal.code, RefusalCode::Unrecognized);
         assert_eq!(refusal.current_revision, None);
+    }
+
+    #[test]
+    fn a_malformed_refusal_reads_leniently() {
+        #[derive(Deserialize)]
+        struct Holder {
+            #[serde(default, deserialize_with = "deserialize_lenient_refusal")]
+            refusal: Option<Refusal>,
+        }
+        let read = |refusal: serde_json::Value| {
+            serde_json::from_value::<Holder>(serde_json::json!({ "refusal": refusal }))
+                .expect("a malformed refusal never fails the read")
+                .refusal
+        };
+        assert_eq!(read(serde_json::json!("RevisionConflict")), None);
+        assert_eq!(read(serde_json::json!(null)), None);
+        assert_eq!(read(serde_json::json!([1, 2])), None);
+        assert_eq!(
+            read(serde_json::json!({"code": {"nested": true}})),
+            Some(Refusal::new(RefusalCode::Unrecognized))
+        );
+        assert_eq!(
+            read(serde_json::json!({"current_revision": 3})),
+            Some(Refusal {
+                code: RefusalCode::Unrecognized,
+                current_revision: Some(3),
+            })
+        );
+        for revision in [
+            serde_json::json!("7"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            assert_eq!(
+                read(serde_json::json!({"code": "RevisionConflict", "current_revision": revision})),
+                Some(Refusal::new(RefusalCode::RevisionConflict))
+            );
+        }
+        assert_eq!(
+            read(serde_json::json!({"code": "RevisionConflict", "current_revision": 7})),
+            Some(Refusal::revision_conflict(7))
+        );
+        assert_eq!(
+            serde_json::from_value::<Holder>(serde_json::json!({}))
+                .unwrap()
+                .refusal,
+            None
+        );
     }
 
     #[test]

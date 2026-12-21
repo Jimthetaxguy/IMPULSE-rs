@@ -337,10 +337,18 @@ where
             // That includes a ledger that refuses the receipt (a revision
             // conflict, an invalid transition): the refusal is definite, but
             // it is a refusal of the receipt, and the effect it would have
-            // recorded already ran, so `FailedKnown` would be false.
+            // recorded already ran, so `FailedKnown` would be false. For the
+            // same reason the response carries no typed refusal (ADR-0025
+            // rule 16): a `RevisionConflict` here must not invite a client to
+            // re-read and retry, which would rerun the side effect. See
+            // `ReceiptRefusedAfterEffect`.
             let updated = persist_governed_mutation(state, mutation_request)
                 .await
-                .map_err(ProducerSideEffectError::ReceiptLost)?;
+                .map_err(|error| {
+                    ProducerSideEffectError::ReceiptLost(
+                        super::refusal::ReceiptRefusedAfterEffect::wrap(error),
+                    )
+                })?;
             Ok((updated, receipt))
         },
     )

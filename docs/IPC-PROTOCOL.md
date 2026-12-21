@@ -44,6 +44,9 @@ Requests with no data omit the `data` field:
 {"type": "ConflictCheck", "data": {"has_conflict": true, "conflicting_sessions": ["id1"]}}
 ```
 
+`refusal` on `Error` is optional (v13+): present only on a known refusal, and `current_revision`
+inside it only on a `RevisionConflict` whose current revision the daemon knows.
+
 ---
 
 ## Protocol Version
@@ -60,7 +63,8 @@ request/response decoding. When the daemon answers ``Failed to parse request: un
 `<Type>`, expected one of …`` for the request's own type, `DaemonClient` sends `Ping` on the same
 connection (the daemon keeps reading after a parse error), waiting at most two seconds. If the
 reported version differs from its own or is missing, it replaces the parse error with one that
-names both versions and how to restart the daemon from the current build. A same-version daemon's parse error, and an unknown response variant, still fail through the
+names both versions and how to restart the daemon from the current build; the rewritten error keeps
+the daemon's original `refusal` code (from v13, `InvalidRequest`), so only the message changes. A same-version daemon's parse error, and an unknown response variant, still fail through the
 ordinary Serde or client error path. The reported number is observability, not negotiated
 compatibility.
 
@@ -657,10 +661,16 @@ text it was before v13; `refusal` is omitted when the daemon does not recognize 
 | `InvalidRequest` | The request is malformed | Field validation, request contracts, unparseable or oversized lines, page limits and cursors |
 
 A client that does not know a code reads it as `Unrecognized` (`impulse_ops::refusal::RefusalCode`)
-rather than failing to parse the response. `DaemonClient` returns a refused governed, memory, or
+rather than failing to parse the response, and a malformed `refusal` never makes the `Error`
+unreadable: anything but an object reads as no refusal, a missing or non-string `code` as
+`Unrecognized`, and a `current_revision` that is not a non-negative integer as absent. `DaemonClient` returns a refused governed, memory, or
 blackboard request as an `impulse_ops::refusal::RefusalError`, whose text is the same as before.
 Fenced writes, idempotency conflicts, workspace mismatches, invalid transitions, and every other
-failure stay plain `Error` responses.
+failure stay plain `Error` responses. So does any failure loading or re-validating state already on
+disk (a stored record with a foreign project id or an invalid registration is the daemon's problem,
+not the caller's), unavailable peer credentials, and a producer receipt the ledger refuses after
+the side effect ran: a `RevisionConflict` there must not invite a retry that reruns the effect, so
+only the pre-check before anything runs carries the code.
 
 ### Busy
 

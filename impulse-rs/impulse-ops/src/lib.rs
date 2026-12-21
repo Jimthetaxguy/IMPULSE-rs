@@ -173,8 +173,13 @@ pub enum WorkbenchDaemonResponse {
     Error {
         message: String,
         /// Present only on a known refusal (protocol v13, ADR-0025 rule 16).
-        /// Absent, the JSON is exactly what earlier versions sent.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Absent, the JSON is exactly what earlier versions sent. Read
+        /// leniently: a malformed refusal never makes the `Error` unreadable.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "refusal::deserialize_lenient_refusal"
+        )]
         refusal: Option<refusal::Refusal>,
     },
     Busy {

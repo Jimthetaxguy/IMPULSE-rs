@@ -204,7 +204,10 @@ What remains is weaker than it should be in five places:
     validation, request contracts, unparseable or oversized lines, and page limits and cursors.
     `DaemonClient` returns a refusal as `impulse_ops::refusal::RefusalError` with its usual text.
     Fenced writes, idempotency conflicts, workspace mismatches, and invalid transitions stay plain
-    `Error`s.
+    `Error`s, as do failures loading stored state, unavailable peer credentials, and a producer
+    receipt refused after its side effect ran (`RevisionConflict` is only the pre-check's). Clients
+    read a malformed `refusal` leniently instead of failing the `Error`. The desktop does not act
+    on the codes yet: it still shows the message, as before.
 17. **Listings page with a cursor.** `ListGovernedTasks`, receipt and event listings, and other
     unbounded listings take a limit (default 50, at most 200, matching the blackboard reads) and
     return an opaque cursor ordered by creation time and id.

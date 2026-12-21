@@ -263,7 +263,13 @@ pub enum DaemonResponse {
         message: String,
         /// A known refusal's typed code (protocol v13, ADR-0025 rule 16).
         /// Omitted when absent, so an unrecognized error's JSON is unchanged.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Read leniently: a malformed refusal never makes the `Error`
+        /// unreadable.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "impulse_ops::refusal::deserialize_lenient_refusal"
+        )]
         refusal: Option<impulse_ops::refusal::Refusal>,
     },
     Busy {
@@ -829,6 +835,45 @@ mod tests {
                 assert_eq!(refusal, None);
             }
             other => panic!("expected Error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_daemon_response_error_with_a_malformed_refusal_still_parses() {
+        use impulse_ops::refusal::{Refusal, RefusalCode};
+        for (refusal, expected) in [
+            (
+                serde_json::json!({"code": {"kind": "RevisionConflict"}}),
+                Some(Refusal::new(RefusalCode::Unrecognized)),
+            ),
+            (
+                serde_json::json!({"code": "RevisionConflict", "current_revision": "4"}),
+                Some(Refusal::new(RefusalCode::RevisionConflict)),
+            ),
+            (
+                serde_json::json!({"code": "RevisionConflict", "current_revision": -4}),
+                Some(Refusal::new(RefusalCode::RevisionConflict)),
+            ),
+            (serde_json::json!("NotFound"), None),
+        ] {
+            let line = serde_json::json!({"type": "Error", "data": {
+                "message": "kept",
+                "refusal": refusal,
+            }});
+            match serde_json::from_value::<DaemonResponse>(line.clone()) {
+                Ok(DaemonResponse::Error { message, refusal }) => {
+                    assert_eq!(message, "kept");
+                    assert_eq!(refusal, expected, "{line}");
+                }
+                other => panic!("expected Error for {line}, got {other:?}"),
+            }
+            match serde_json::from_str::<impulse_ops::WorkbenchDaemonResponse>(&line.to_string()) {
+                Ok(impulse_ops::WorkbenchDaemonResponse::Error { message, refusal }) => {
+                    assert_eq!(message, "kept");
+                    assert_eq!(refusal, expected, "{line}");
+                }
+                other => panic!("expected Error for {line}, got {other:?}"),
+            }
         }
     }
 
