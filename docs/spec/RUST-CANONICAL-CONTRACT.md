@@ -2,7 +2,7 @@
 title: Rust Canonical Product Contract
 description: Authoritative product contract for Impulse based on impulse-rs
 version: '2.1'
-updated: 2026-09-14
+updated: 2026-12-21
 type: specification
 category: core
 phase: all
@@ -434,7 +434,9 @@ The daemon exposes a JSON-line Unix socket protocol (`impulse.sock`). Full spec:
 - `GetOpsSnapshot`, `SubscribeOps { since_seq? }`, `PublishTerminalOps { report: TerminalOpsReport }`
 - `ListArtifacts { limit? }`, `GetArtifact { artifact_id }`, `RunArtifactAction { artifact_id, action_id, params? }`
 - `RegisterGovernedTask { registration }`, `GetGovernedTask { project_id, task_id }`,
-  `ListGovernedTasks { project_id }`, `MutateGovernedTask { request }`
+  `ListGovernedTasks { project_id }`,
+  `ListGovernedTasksPage { request: { project_id, cursor?, limit? } }` (v12),
+  `MutateGovernedTask { request }`
 - `SubmitGovernedClaim { request }`, `RunGovernedVerification { request }`,
   `RunGovernedSupervisorReview { request }`
 

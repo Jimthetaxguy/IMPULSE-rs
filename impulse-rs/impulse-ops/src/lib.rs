@@ -14,6 +14,7 @@ pub mod memory_candidate;
 pub mod memory_wiring;
 pub mod operator_capability;
 pub mod role_assignment;
+pub mod task_listing;
 
 /// Shared daemon protocol version for GUI/operator workbench compatibility.
 ///
@@ -29,7 +30,9 @@ pub mod role_assignment;
 /// `DecideMemoryCandidate` review endpoints.
 /// v11 (ADR-0023 addendum) adds the read-only `ListBlackboardEntries` and
 /// `ReadBlackboardEntry` endpoints.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 11;
+/// v12 (ADR-0025 rule 17) adds the read-only `ListGovernedTasksPage`, a
+/// cursor-paged form of `ListGovernedTasks`.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
@@ -104,6 +107,11 @@ pub enum WorkbenchDaemonRequest {
     },
     ListGovernedTasks {
         project_id: String,
+    },
+    /// One cursor-paged slice of the project's governed tasks, newest first
+    /// (ADR-0025 rule 17). Read-only.
+    ListGovernedTasksPage {
+        request: task_listing::ListGovernedTasksPageRequest,
     },
     MutateGovernedTask {
         request: governed_task::GovernedTaskMutationRequest,
@@ -1571,6 +1579,13 @@ mod tests {
             WorkbenchDaemonRequest::ListGovernedTasks {
                 project_id: "demo".into(),
             },
+            WorkbenchDaemonRequest::ListGovernedTasksPage {
+                request: task_listing::ListGovernedTasksPageRequest {
+                    project_id: "demo".into(),
+                    cursor: None,
+                    limit: Some(20),
+                },
+            },
             WorkbenchDaemonRequest::MutateGovernedTask {
                 request: gt::GovernedTaskMutationRequest {
                     request_id: request_id("request-mutate"),
@@ -1708,6 +1723,9 @@ mod tests {
                 }
                 WorkbenchDaemonRequest::GetGovernedTask { .. } => ("GetGovernedTask", false),
                 WorkbenchDaemonRequest::ListGovernedTasks { .. } => ("ListGovernedTasks", false),
+                WorkbenchDaemonRequest::ListGovernedTasksPage { .. } => {
+                    ("ListGovernedTasksPage", false)
+                }
                 WorkbenchDaemonRequest::MutateGovernedTask { .. } => ("MutateGovernedTask", false),
                 WorkbenchDaemonRequest::SubmitGovernedClaim { .. } => {
                     ("SubmitGovernedClaim", false)
@@ -1747,7 +1765,7 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            32,
+            33,
             "every WorkbenchDaemonRequest variant is listed"
         );
     }
