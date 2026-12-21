@@ -4,7 +4,10 @@
 //!
 //! Source for the comparison: Handoff Curves (arXiv:2610.15993, abstract) asks
 //! that every router be reported beside a simple fixed policy chosen on
-//! training data.
+//! training data. When policies cover different subsets of test tasks, a second
+//! table synchronized on their shared task intersection is also printed so
+//! tail-latency (p95) and pass-rate comparisons use common inputs
+//! (arXiv:2612.30107).
 //!
 //! Input: JSONL, one record per run.
 //!   {"task_id":"t1","split":"train","category":"refactor","policy":"fixed:sonnet",
@@ -92,7 +95,20 @@ fn best_fixed<'a>(train: impl Iterator<Item = &'a Run>) -> Option<String> {
         .map(|(m, _)| m.to_string())
 }
 
-fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
+fn shared_task_ids<'a>(sets: &[&[&'a Run]]) -> BTreeSet<&'a str> {
+    let mut iter = sets.iter();
+    let Some(first) = iter.next() else {
+        return BTreeSet::new();
+    };
+    let mut common: BTreeSet<&'a str> = first.iter().map(|r| r.task_id.as_str()).collect();
+    for runs in iter {
+        let ids: BTreeSet<&'a str> = runs.iter().map(|r| r.task_id.as_str()).collect();
+        common.retain(|id| ids.contains(id));
+    }
+    common
+}
+
+fn evaluate_with_shared(runs: &[Run]) -> (Vec<Report>, Vec<Report>, Vec<String>) {
     let mut notes = Vec::new();
     let train: Vec<&Run> = runs.iter().filter(|r| r.split == "train").collect();
     let test: Vec<&Run> = runs.iter().filter(|r| r.split == "test").collect();
@@ -107,13 +123,14 @@ fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
         out
     };
 
-    let mut reports = vec![report("current selector", &pick("current"))];
+    let mut named_sets: Vec<(String, Vec<&Run>)> =
+        vec![("current selector".to_string(), pick("current"))];
 
     let global = best_fixed(train.iter().copied());
     match &global {
-        Some(m) => reports.push(report(
-            &format!("single best fixed ({m}, fitted on train)"),
-            &pick(&format!("fixed:{m}")),
+        Some(m) => named_sets.push((
+            format!("single best fixed ({m}, fitted on train)"),
+            pick(&format!("fixed:{m}")),
         )),
         None => notes.push("no fixed-model train runs: single best fixed not reported".into()),
     }
@@ -138,10 +155,15 @@ fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
             }
         }
     }
-    reports.push(report(
-        "choose-at-start (by category, fitted on train)",
-        &start,
+    named_sets.push((
+        "choose-at-start (by category, fitted on train)".to_string(),
+        start,
     ));
+
+    let reports: Vec<Report> = named_sets
+        .iter()
+        .map(|(name, rs)| report(name, rs))
+        .collect();
 
     for r in &reports {
         if r.tasks < test_tasks.len() {
@@ -153,23 +175,43 @@ fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
             ));
         }
     }
+
+    let slices: Vec<&[&Run]> = named_sets.iter().map(|(_, rs)| rs.as_slice()).collect();
+    let shared_ids = shared_task_ids(&slices);
+    let shared_reports = if shared_ids.len() < test_tasks.len() {
+        notes.push(format!(
+            "shared test tasks across all reported policies: {} of {} (synchronized table below; compare p95 ms and pass rate on the shared set)",
+            shared_ids.len(),
+            test_tasks.len()
+        ));
+        named_sets
+            .iter()
+            .map(|(name, rs)| {
+                let filtered: Vec<&Run> = rs
+                    .iter()
+                    .copied()
+                    .filter(|r| shared_ids.contains(r.task_id.as_str()))
+                    .collect();
+                report(name, &filtered)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    (reports, shared_reports, notes)
+}
+
+#[cfg(test)]
+fn evaluate(runs: &[Run]) -> (Vec<Report>, Vec<String>) {
+    let (reports, _, notes) = evaluate_with_shared(runs);
     (reports, notes)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args()
-        .nth(1)
-        .ok_or("usage: selector_baselines <runs.jsonl>")?;
-    let text = std::fs::read_to_string(path)?;
-    let runs: Vec<Run> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
-    let (reports, notes) = evaluate(&runs);
+fn print_table(header: &str, reports: &[Report]) {
     println!(
         "{:<52}{:>7}{:>9}{:>14}{:>10}{:>10}",
-        "policy (test split only)", "tasks", "pass", "$/success", "p50 ms", "p95 ms"
+        header, "tasks", "pass", "$/success", "p50 ms", "p95 ms"
     );
     for r in reports {
         let cps = r
@@ -185,6 +227,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r.p50_ms,
             r.p95_ms
         );
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("usage: selector_baselines <runs.jsonl>")?;
+    let text = std::fs::read_to_string(path)?;
+    let runs: Vec<Run> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let (reports, shared_reports, notes) = evaluate_with_shared(&runs);
+    print_table("policy (test split only)", &reports);
+    if !shared_reports.is_empty() {
+        println!();
+        print_table("policy (shared test tasks only)", &shared_reports);
     }
     for n in notes {
         println!("note: {n}");
@@ -264,6 +324,28 @@ mod tests {
         d.retain(|r| !(r.task_id == "y" && r.policy == "current"));
         let (_, notes) = evaluate(&d);
         assert!(notes.iter().any(|n| n.contains("current selector: 1 of 2")));
+    }
+
+    #[test]
+    fn shared_table_omitted_when_all_policies_cover_all_test_tasks() {
+        let (_, shared, notes) = evaluate_with_shared(&data());
+        assert!(shared.is_empty());
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn shared_table_synchronizes_policies_when_runs_are_missing() {
+        let mut d = data();
+        d.retain(|r| !(r.task_id == "y" && r.policy == "current"));
+        let (_, shared, notes) = evaluate_with_shared(&d);
+        assert_eq!(shared.len(), 3);
+        assert!(shared.iter().all(|r| r.tasks == 1 && r.passes == 1));
+        assert_eq!(shared[0].p95_ms, 12.0);
+        assert_eq!(shared[1].p95_ms, 10.0);
+        assert_eq!(shared[2].p95_ms, 10.0);
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("shared test tasks across all reported policies: 1 of 2")));
     }
 
     #[test]
