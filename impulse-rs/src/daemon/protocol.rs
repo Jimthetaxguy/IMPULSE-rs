@@ -124,6 +124,11 @@ pub enum DaemonRequest {
     ListGovernedTasks {
         project_id: String,
     },
+    /// One cursor-paged slice of the project's governed tasks, newest first
+    /// (ADR-0025 rule 17, protocol v12). Read-only; open to every connection.
+    ListGovernedTasksPage {
+        request: impulse_ops::task_listing::ListGovernedTasksPageRequest,
+    },
     MutateGovernedTask {
         request: impulse_ops::governed_task::GovernedTaskMutationRequest,
     },
@@ -334,6 +339,7 @@ pub(crate) fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RegisterGovernedTask { .. } => "RegisterGovernedTask",
         DaemonRequest::GetGovernedTask { .. } => "GetGovernedTask",
         DaemonRequest::ListGovernedTasks { .. } => "ListGovernedTasks",
+        DaemonRequest::ListGovernedTasksPage { .. } => "ListGovernedTasksPage",
         DaemonRequest::MutateGovernedTask { .. } => "MutateGovernedTask",
         DaemonRequest::SubmitGovernedClaim { .. } => "SubmitGovernedClaim",
         DaemonRequest::RunGovernedVerification { .. } => "RunGovernedVerification",
@@ -370,7 +376,7 @@ mod tests {
     // ── PROTOCOL_VERSION ───────────────────────────────────────────────
 
     #[test]
-    fn test_protocol_version_is_eleven() {
+    fn test_protocol_version_is_twelve() {
         // v7 (ADR-0018) adds PresentOperatorCapability and the operator-class
         // requirement on RecordOperatorDecision. v8 (ADR-0019) adds the
         // staged-worktree world scope: the MaterializeStagedWorktree /
@@ -382,7 +388,8 @@ mod tests {
         // `pending_rerun_reason`. v10 (ADR-0020) adds ListMemoryCandidates and
         // the operator-class DecideMemoryCandidate. v11 (ADR-0023 addendum)
         // adds the read-only ListBlackboardEntries and ReadBlackboardEntry.
-        assert_eq!(PROTOCOL_VERSION, 11);
+        // v12 (ADR-0025 rule 17) adds the read-only ListGovernedTasksPage.
+        assert_eq!(PROTOCOL_VERSION, 12);
     }
 
     #[test]
@@ -890,6 +897,9 @@ mod tests {
             }
             impulse_ops::WorkbenchDaemonRequest::GetGovernedTask { .. } => "GetGovernedTask",
             impulse_ops::WorkbenchDaemonRequest::ListGovernedTasks { .. } => "ListGovernedTasks",
+            impulse_ops::WorkbenchDaemonRequest::ListGovernedTasksPage { .. } => {
+                "ListGovernedTasksPage"
+            }
             impulse_ops::WorkbenchDaemonRequest::MutateGovernedTask { .. } => "MutateGovernedTask",
             impulse_ops::WorkbenchDaemonRequest::SubmitGovernedClaim { .. } => {
                 "SubmitGovernedClaim"
@@ -1001,6 +1011,15 @@ mod tests {
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::ListGovernedTasks {
             project_id: "demo".into(),
         });
+        assert_shared_request_compatible(
+            impulse_ops::WorkbenchDaemonRequest::ListGovernedTasksPage {
+                request: impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                    project_id: "demo".into(),
+                    cursor: Some("gt1.00".into()),
+                    limit: Some(10),
+                },
+            },
+        );
         assert_shared_request_compatible(impulse_ops::WorkbenchDaemonRequest::MutateGovernedTask {
             request: impulse_ops::governed_task::GovernedTaskMutationRequest {
                 request_id: impulse_ops::governed_task::GovernedRequestId::try_new("request-2")
@@ -1192,7 +1211,7 @@ mod tests {
     /// Number of `DaemonRequest` variants. `request_type_name` is an exhaustive
     /// match, so adding a variant fails to compile there; bump this and add the
     /// variant to `every_daemon_request` in the same change.
-    const DAEMON_REQUEST_VARIANT_COUNT: usize = 55;
+    const DAEMON_REQUEST_VARIANT_COUNT: usize = 56;
 
     fn wire_timestamp() -> chrono::DateTime<chrono::Utc> {
         "2026-10-23T12:34:56Z".parse().unwrap()
@@ -1413,6 +1432,16 @@ mod tests {
                 "ListGovernedTasks",
                 DaemonRequest::ListGovernedTasks {
                     project_id: "demo".into(),
+                },
+            ),
+            (
+                "ListGovernedTasksPage",
+                DaemonRequest::ListGovernedTasksPage {
+                    request: impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                        project_id: "demo".into(),
+                        cursor: None,
+                        limit: None,
+                    },
                 },
             ),
             (

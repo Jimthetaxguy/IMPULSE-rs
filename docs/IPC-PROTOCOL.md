@@ -1,7 +1,7 @@
 # Impulse IPC Protocol
 
 > Unix domain socket protocol between Impulse daemon and clients (GUI, CLI `--daemon` mode).
-> **Protocol version: 11** — see [Version section](#protocol-version) for upgrade notes.
+> **Protocol version: 12** — see [Version section](#protocol-version) for upgrade notes.
 
 ---
 
@@ -52,7 +52,7 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **11** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **12** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
@@ -73,6 +73,10 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v11:** v12 (ADR-0025 rule 17) adds `ListGovernedTasksPage`, a read-only request
+open to any connection that returns at most 200 governed tasks and a cursor for the next page.
+`ListGovernedTasks` is unchanged. Nothing else changes; an older client is unaffected.
 
 **Upgrading from v10:** v11 (ADR-0023 addendum) adds `ListBlackboardEntries` and
 `ReadBlackboardEntry`, read-only requests open to any connection that page the project's
@@ -212,13 +216,25 @@ reads the file — see ADR-0018.
 |---------|------|-------|-------------|
 | `RegisterGovernedTask` | `{registration}` | v4 | Persist the client-proposed distinct task identity before PTY launch |
 | `GetGovernedTask` | `{project_id, task_id}` | v4 | Return one authoritative governed task, if present |
-| `ListGovernedTasks` | `{project_id}` | v4 | Return the bound project's governed task records |
+| `ListGovernedTasks` | `{project_id}` | v4 | Return every governed task record in the bound project, newest first |
+| `ListGovernedTasksPage` | `{request: {project_id, cursor?, limit?}}` | v12 | One page of the same records in the same order: `{project_id, tasks, next_cursor?}` (read-only) |
 | `MutateGovernedTask` | `{request}` | v4 | Apply an expected-revision/idempotency-key lifecycle mutation and return authoritative state |
 | `SubmitGovernedClaim` | `{request: {request_id, project_id, task_id, expected_revision, summary, artifact_ids[]}}` | v5 | Derive assigned Worker and clean Git subject, then record the claim |
 | `RunGovernedVerification` | `{request: {request_id, project_id, task_id, expected_revision}}` | v5 | Run the task's closed verification profile and derive evidence |
 | `RunGovernedSupervisorReview` | `{request: {request_id, project_id, task_id, expected_revision}}` | v5 | Run one strict API-only Supervisor review and derive its verdict |
 | `PromoteGovernedOutcome` | `{request: {request_id, project_id, task_id, expected_revision}}` | v9 | Fast-forward the canonical branch onto an accepted staged outcome (operator-class) |
 | `DiscardGovernedStagedWorktree` | `{request: {request_id, project_id, task_id, expected_revision, reason}}` | v9 | Reclaim a finished staged worktree (operator-class) |
+
+`ListGovernedTasks` and `ListGovernedTasksPage` both order tasks newest `created_at` first,
+breaking ties by task id, also descending (from v12; before it, tied tasks came out in ascending id
+order). `limit` is 1 to 200 and defaults to 50. `next_cursor` is present only when more tasks
+follow; pass it back unchanged as `cursor`. A cursor names a position in that order, not a task, so
+a client keeps its place when tasks are registered while it pages. A limit out of range, or a
+cursor this daemon did not issue, is refused with an `Error` response.
+
+The limit counts tasks, not bytes. Each task still carries its full event history, so a client
+reading long-running tasks should ask for a smaller page. ADR-0025 rule 17 also asks for paged
+receipt and event listings; those are not built yet.
 
 ### Memory review
 
@@ -577,7 +593,7 @@ All responses use the `DaemonResponse` enum.
 Contains the result as a JSON value. The structure depends on the request.
 
 ```json
-{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 11}}}
+{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 12}}}
 ```
 
 ### Error
@@ -672,6 +688,15 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 ---
 
 ## Changelog
+
+### v12 — Paged governed-task listing
+
+Added 2026-12-21 (ADR-0025 rule 17):
+
+- `ListGovernedTasksPage` request variant, read-only and open to every connection class.
+- `ListGovernedTasks` gains a defined tie-break: tasks with the same `created_at` now come out in
+  descending id order, matching the paged form.
+- `DaemonClient::list_governed_tasks_page`.
 
 ### v11 — Blackboard read endpoint
 
