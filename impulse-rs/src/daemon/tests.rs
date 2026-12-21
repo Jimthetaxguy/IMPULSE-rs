@@ -887,9 +887,102 @@ mod tests {
                 assert_eq!(result["sessions"].as_u64().unwrap(), 0);
                 assert_eq!(result["active"].as_u64().unwrap(), 0);
                 assert!(result["protocol_version"].as_u64().is_some());
+                // No `.impulse/project.json` yet: the block is present and null.
+                assert!(result["project"].is_null(), "{result}");
             }
             _ => panic!("Expected Ok response"),
         }
+    }
+
+    /// ADR-0025 rule 1: `Status` reports the minted id, its label, the
+    /// folder-name id, and whether the root moved since the id was minted.
+    #[tokio::test]
+    async fn test_handle_status_reports_the_project_identity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("status-repo");
+        let impulse_dir = root.join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::State::new(impulse_dir.clone()).unwrap());
+        let identity = state.ensure_project_identity().unwrap();
+
+        let DaemonResponse::Ok { result } = handle_status(&state).await else {
+            panic!("Expected Ok response");
+        };
+        let project = &result["project"];
+        assert_eq!(project["id"], identity.project_id().as_str());
+        assert_eq!(project["label"], "status-repo");
+        assert_eq!(project["storage_id"], "status-repo");
+        assert_eq!(project["origin_legacy_id"], "status-repo");
+        assert_eq!(project["root_moved"], false);
+        assert!(project.get("error").is_none(), "{project}");
+
+        // The same `.impulse` under another root (a copy): same id, moved.
+        let copy_root = tmp.path().join("status-copy");
+        let copy_dir = copy_root.join(".impulse");
+        std::fs::create_dir_all(&copy_dir).unwrap();
+        std::fs::copy(
+            crate::state::project_identity::identity_path(&impulse_dir),
+            crate::state::project_identity::identity_path(&copy_dir),
+        )
+        .unwrap();
+        let copy = std::sync::Arc::new(crate::state::State::new(copy_dir).unwrap());
+        let DaemonResponse::Ok { result } = handle_status(&copy).await else {
+            panic!("Expected Ok response");
+        };
+        assert_eq!(result["project"]["id"], identity.project_id().as_str());
+        assert_eq!(result["project"]["root_moved"], true);
+    }
+
+    /// After a folder rename, records are stored under the *current* folder
+    /// name, so `storage_id` reports that, while `origin_legacy_id` keeps the
+    /// name recorded when the id was minted.
+    #[tokio::test]
+    async fn test_handle_status_after_a_rename_reports_the_live_storage_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("before-rename");
+        std::fs::create_dir_all(root.join(".impulse")).unwrap();
+        let identity = {
+            let state = crate::state::State::new(root.join(".impulse")).unwrap();
+            state.ensure_project_identity().unwrap()
+        };
+        let renamed = tmp.path().join("after-rename");
+        std::fs::rename(&root, &renamed).unwrap();
+
+        let state =
+            std::sync::Arc::new(crate::state::State::new(renamed.join(".impulse")).unwrap());
+        assert_eq!(state.governed_project_id(), "after-rename");
+        let DaemonResponse::Ok { result } = handle_status(&state).await else {
+            panic!("Expected Ok response");
+        };
+        let project = &result["project"];
+        assert_eq!(project["id"], identity.project_id().as_str());
+        assert_eq!(project["label"], "before-rename");
+        assert_eq!(project["storage_id"], "after-rename");
+        assert_eq!(project["storage_id"], state.governed_project_id());
+        assert_eq!(project["origin_legacy_id"], "before-rename");
+        assert_eq!(project["root_moved"], true);
+    }
+
+    /// A corrupt `project.json` is reported as an `error`, unlike a missing
+    /// one (`null`).
+    #[tokio::test]
+    async fn test_handle_status_reports_a_corrupt_project_identity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let impulse_dir = tmp.path().join("corrupt-repo").join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        std::fs::write(
+            crate::state::project_identity::identity_path(&impulse_dir),
+            b"not json",
+        )
+        .unwrap();
+        let state = std::sync::Arc::new(crate::state::State::new(impulse_dir).unwrap());
+        let DaemonResponse::Ok { result } = handle_status(&state).await else {
+            panic!("Expected Ok response");
+        };
+        let project = &result["project"];
+        let error = project["error"].as_str().expect("an error string");
+        assert!(error.contains("project.json"), "{error}");
+        assert!(project.get("id").is_none(), "{project}");
     }
 
     #[tokio::test]
@@ -1630,6 +1723,10 @@ mod tests {
             !daemon.socket_path().exists(),
             "a refused daemon must not bind"
         );
+        assert!(
+            !tmp.path().join(".impulse/project.json").exists(),
+            "a refused daemon must not create the project identity"
+        );
 
         drop(held);
         // A child another test forks in this process holds a copy of the
@@ -1647,6 +1744,115 @@ mod tests {
             matches!(again, Ok(Some(_))),
             "released with its holder: {again:?}"
         );
+    }
+
+    /// Poll (every 20 ms, up to 10 s) until `done` holds while `start` runs.
+    /// `None` once it holds; `Some(result)` if `start` returned first. Panics
+    /// when the wait runs out. `start` is dropped (the daemon stops serving
+    /// and releases its lock) when this returns.
+    async fn run_daemon_until(
+        start: impl std::future::Future<Output = anyhow::Result<()>>,
+        what: &str,
+        mut done: impl FnMut() -> bool,
+    ) -> Option<anyhow::Result<()>> {
+        let wait = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            result = start => Some(result),
+            () = wait => None,
+        }
+    }
+
+    /// Whether a daemon is accepting connections on `socket`.
+    fn daemon_is_serving(socket: &std::path::Path) -> bool {
+        std::os::unix::net::UnixStream::connect(socket).is_ok()
+    }
+
+    /// ADR-0025 rule 1: daemon start mints `.impulse/project.json` when it is
+    /// missing and keeps it on the next start; the running daemon accepts it.
+    #[tokio::test]
+    async fn test_start_creates_the_project_identity_once() {
+        use super::super::Daemon;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let identity_path = tmp.path().join(".impulse/project.json");
+        let state = state_in_project(&tmp);
+        assert!(state.project_identity().is_none());
+        assert!(!identity_path.exists());
+
+        let daemon = Daemon::new(state.clone());
+        let early = run_daemon_until(daemon.start(), "the project identity", || {
+            identity_path.exists() && state.project_identity().is_some()
+        })
+        .await;
+        assert!(early.is_none(), "the daemon stopped early: {early:?}");
+        drop(daemon);
+        let first = crate::state::project_identity::load(&tmp.path().join(".impulse"))
+            .unwrap()
+            .expect("daemon start creates the identity");
+        assert_eq!(state.project_identity(), Some(first.clone()));
+        assert!(state
+            .list_governed_tasks(first.project_id().as_str())
+            .is_ok());
+
+        let reopened = state_in_project(&tmp);
+        assert_eq!(reopened.project_identity(), Some(first.clone()));
+        // Past the identity step once it serves. A child another test forks
+        // in this process holds a copy of the first daemon's lock descriptor
+        // until it execs, so the release can lag the drop by a moment.
+        let mut attempts = 0;
+        loop {
+            let daemon = Daemon::new(reopened.clone());
+            let socket = daemon.socket_path().clone();
+            match run_daemon_until(daemon.start(), "the daemon to serve", || {
+                daemon_is_serving(&socket)
+            })
+            .await
+            {
+                None => break,
+                Some(Err(error))
+                    if format!("{error:#}").contains("lock held") && attempts < 100 =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Some(other) => panic!("the daemon stopped before serving: {other:?}"),
+            }
+        }
+        assert_eq!(reopened.project_identity(), Some(first));
+    }
+
+    /// A corrupt identity file is reported and left alone; the daemon still
+    /// starts.
+    #[tokio::test]
+    async fn test_start_survives_a_corrupt_project_identity() {
+        use super::super::Daemon;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let identity_path = tmp.path().join(".impulse/project.json");
+        let state = state_in_project(&tmp);
+        std::fs::write(&identity_path, b"not json").unwrap();
+        let daemon = Daemon::new(state.clone());
+        let socket = daemon.socket_path().clone();
+        let early = run_daemon_until(daemon.start(), "the daemon to serve", || {
+            daemon_is_serving(&socket)
+        })
+        .await;
+        assert!(
+            early.is_none(),
+            "the daemon should be serving, got {early:?}"
+        );
+        assert_eq!(std::fs::read(&identity_path).unwrap(), b"not json");
+        assert!(state.project_identity().is_none());
+        assert!(state
+            .project_identity_error()
+            .is_some_and(|error| error.contains("project.json")));
     }
 
     // ── Stale socket detection tests ─────────────────────

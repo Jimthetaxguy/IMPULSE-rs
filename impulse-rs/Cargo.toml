@@ -67,7 +67,7 @@ impulse-step-model = { path = "impulse-step-model" }
 chrono = { version = "0.4", features = ["serde"] }
 
 # UUID for session IDs
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 # File operations
 dirs = "6"

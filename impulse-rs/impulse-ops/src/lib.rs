@@ -13,6 +13,8 @@ pub mod governed_wiring;
 pub mod memory_candidate;
 pub mod memory_wiring;
 pub mod operator_capability;
+/// ADR-0025 rule 1: minted project ids and `.impulse/project.json`.
+pub mod project_identity;
 pub mod role_assignment;
 pub mod task_listing;
 

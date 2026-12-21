@@ -135,11 +135,39 @@ and idempotency request ID; process exit and review/acceptance remain independen
 | Request | Data | Since | Description |
 |---------|------|-------|-------------|
 | `Ping` | — | v1 | Health check, returns `Ok` |
-| `Status` | — | v1 | Returns session count, active count, protocol version |
+| `Status` | — | v1 | Returns session count, active count, protocol version, `project` |
 | `CreateSession` | `{name, platform?}` | v1 | Create a new session |
 | `EndSession` | `{session_id, summary}` | v1 | End session with summary |
 | `GetSession` | `{session_id}` | v1 | Get details for a specific session |
 | `ListSessions` | — | v1 | Returns array of session objects |
+
+`Status` also carries an additive `project` field (no protocol version change): the minted
+project identity from `.impulse/project.json` (ADR-0025 rule 1), or `null` when the file does not
+exist. The daemon creates the file at start if it is missing, and `impulse-rs init` creates it too.
+
+```json
+{"sessions": 0, "active": 0, "protocol_version": 11,
+ "project": {"id": "019b4a3e-8c2d-7f10-9a6b-0123456789ab", "label": "my-repo",
+             "storage_id": "my-repo", "origin_legacy_id": "my-repo", "root_moved": false}}
+```
+
+- `id` is the minted project id; `label` is the folder name when it was minted.
+- `storage_id` is the folder-name id records are stored under **now**, taken from the current
+  folder name. After a rename it differs from `origin_legacy_id`.
+- `origin_legacy_id` is the folder-name id recorded in `project.json` when the id was minted.
+- `root_moved` is true when the project root's path no longer hashes to the one recorded when the
+  id was minted: the folder was moved or renamed, or this is a copy that shares the original's id.
+  It is reported, not enforced.
+
+When `project.json` exists but cannot be used (not a regular file, larger than 64 KiB, unreadable,
+or invalid), or the daemon could not create it, `project` is `{"error": "<reason>"}` with no other
+fields; a missing file stays `null`. The file is never replaced in either case.
+
+Requests that carry a `project_id` (governed tasks, memory review, blackboard reads) accept either
+the minted `id` or the folder-name `storage_id`; records are still stored under `storage_id`, and a
+mismatch error names both accepted values. Responses always carry the folder-name (storage) id,
+including the `project_id` inside returned records, even when the request named the minted id: the
+id a request names is resolved to `storage_id` before anything is read or written.
 
 #### Examples
 

@@ -3,7 +3,7 @@ title: "ADR-0025: Control-Plane Identity, Runtime Adapters, Capabilities, Routin
 description: Settles the eight open control-plane questions together - stable ids, a runtime adapter, capability evidence, per-project routing, role grants, and typed refusals
 status: draft
 created: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-21
 type: decision
 category: architecture
 phase: all
@@ -74,6 +74,28 @@ What remains is weaker than it should be in five places:
    by either value, reads match records stored under either one (including the `project_id` already
    inside memory records), and new records are written under the `ProjectId`. Existing data is not
    rewritten.
+
+   The record also stores `origin_root_sha256`, the SHA-256 of the canonical root path when the id
+   was minted. The stored UUIDv7 is the identity; the hash is metadata, never used to identify the
+   project. A current root that hashes differently tells Impulse the folder was moved, renamed, or
+   copied (a copy shares the original's id), and the daemon reports that as `root_moved` in
+   `Status`. It is a fact for callers and refuses nothing. Because copies share an id, routing by
+   `ProjectId` (rule 9) must use `root_moved` to tell an original from its copies rather than
+   trust the id alone. The file is created without replacing one
+   another process wrote, a corrupt file is an error and is never overwritten, and direct-mode
+   commands only read it.
+
+   *Built so far (first step):* the file, the typed `ProjectId`, creation on `init` and daemon
+   start, the `Status` report, and acceptance of either id on governed-task, memory-review, and
+   blackboard requests. Records are still **written** under the folder-name id, because clients
+   still send it; writing under the `ProjectId` is a later step. `project.json` is machine-local:
+   `init` gitignores it, and whoever creates it (init or daemon start) also lists it in the
+   repository's `info/exclude` when the project is in a Git work tree, so a project whose
+   `.impulse/` is partly tracked does not commit it with `git add -A`. A fresh clone therefore has no
+   `project.json` and mints its own id at its first `init` or daemon start, unless someone commits
+   the file anyway (by force or with the ignore removed); then every clone shares the id and its
+   `origin_root_sha256`, and reports `root_moved`. A copied folder (as opposed to a clone) carries
+   the file and shares the id the same way.
 2. **Ids are typed and nest in one chain.** `impulse-ops` gains validated newtypes `ProjectId`,
    `WorkspaceId`, `SessionId`, `RuntimeInstanceId`, and `PaneId`, alongside `GovernedTaskId` and
    `AgentRoleId`, and the runtime kind keeps `AgentPlatformId`. The containment chain is: a
@@ -206,9 +228,10 @@ What remains is weaker than it should be in five places:
 These rules contain a choice an owner should make, not just confirm. Each names the recommended
 option first.
 
-- **Rule 1, project id scheme.** A minted UUID stored in `.impulse/project.json` (recommended:
-  survives moves and renames), or a hash of the canonical root (no new file, but a move is a new
-  project).
+- **Rule 1, project id scheme. Decided by the maintainer on 2026-12-21:** a blend. The minted
+  UUIDv7 stored in `.impulse/project.json` is the identity, paired with a SHA-256 of the canonical
+  root recorded when the project was created, used only to notice a moved or copied folder. (The
+  options were a minted UUID alone, or a hash of the canonical root, where a move is a new project.)
 - **Rule 9, one daemon per project or one daemon for all projects.** Per project (recommended: keeps
   ADR-0011's invariant and today's isolation for free), or a single multiplexing daemon (one
   process, but isolation becomes code inside it).

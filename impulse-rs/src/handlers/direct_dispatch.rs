@@ -900,6 +900,24 @@ mod tests {
             tmp.path().join("config.json").exists(),
             "Init should create config.json"
         );
+        let identity = crate::state::project_identity::load(tmp.path())
+            .unwrap()
+            .expect("Init should create project.json");
+
+        // Init again keeps the same id.
+        dispatch(cli_with(&tmp, Commands::Init)).await.unwrap();
+        let again = crate::state::project_identity::load(tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.project_id(), identity.project_id());
+    }
+
+    /// Direct-mode commands other than `init` only read `project.json`.
+    #[tokio::test]
+    async fn test_dispatch_direct_commands_do_not_create_project_identity() {
+        let tmp = TempDir::new().unwrap();
+        dispatch(cli_with(&tmp, Commands::Status)).await.unwrap();
+        assert!(!tmp.path().join("project.json").exists());
     }
 
     // ── Commands::AddDecision (writes to genome) ──────────────────────────

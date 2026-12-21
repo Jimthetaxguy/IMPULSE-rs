@@ -220,13 +220,18 @@ fn one_line(text: &str) -> String {
 
 /// Direct mode reads this project's own `.impulse`, so it refuses another
 /// project's id the same way the daemon does rather than answering for it.
+/// Either project id is accepted (ADR-0025 rule 1); the folder-name id the
+/// blackboard is read under is returned.
 fn direct_project_id(state: &SharedState, given: Option<String>) -> Result<String> {
-    let own = state.governed_project_id();
+    let accepted = state.accepted_project_ids();
     match given {
-        Some(given) if given != own => bail!(
-            "project_id {given:?} is not this project's; this .impulse directory serves {own:?}"
-        ),
-        _ => Ok(own),
+        None => Ok(accepted.storage_id().to_string()),
+        Some(given) => match accepted.resolve(&given) {
+            Some(storage_id) => Ok(storage_id.to_string()),
+            None => bail!(
+                "project_id {given:?} is not this project's; this .impulse directory serves {accepted}"
+            ),
+        },
     }
 }
 
@@ -337,6 +342,26 @@ mod tests {
         assert!(!text.contains('\u{7}'));
         // Header, column titles, one row and the paging hint: four lines.
         assert_eq!(text.lines().count(), 4, "{text}");
+    }
+
+    #[test]
+    fn test_direct_mode_accepts_the_minted_project_id() {
+        let (_dir, state) = crate::state::test_support::state();
+        let own = state.governed_project_id();
+        let minted = state
+            .ensure_project_identity()
+            .unwrap()
+            .project_id()
+            .to_string();
+        assert_eq!(
+            direct_project_id(&state, Some(minted.clone())).unwrap(),
+            own
+        );
+        let message = direct_project_id(&state, Some("someone-else".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(&own), "{message}");
+        assert!(message.contains(&minted), "{message}");
     }
 
     #[test]

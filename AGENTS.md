@@ -175,6 +175,7 @@ ADR-0020's state and request types cover candidate decisions, `MEMORY.jsonl`, an
 | `DESKTOP_GOVERNED_LIFECYCLE_OUTBOX.json` | Ambiguous launch/exit mutations awaiting reconciliation | Yes |
 | `blackboard.db` | Off-context results and spilled tool output, TTL-purged (ADR-0023); readable over the daemon since protocol v11 (`impulse-rs blackboard`) | Yes |
 | `MEMORY_CANDIDATES.json` | Private accepted-run review queue | Yes |
+| `project.json` | Minted UUIDv7 project id and root hash (ADR-0025 rule 1) | Yes |
 
 ---
 
