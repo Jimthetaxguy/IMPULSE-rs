@@ -74,6 +74,10 @@ pub struct State {
     /// from `LIVE_STATE.json` failed to save, with that line. A retry here
     /// finishes the end instead of recording the session twice.
     half_ended_sessions: std::sync::Mutex<HashMap<String, HistoryEntry>>,
+    /// `.impulse/project.json` as read when this `State` opened, or as the
+    /// daemon created it at start (ADR-0025 rule 1). `State::new` only reads
+    /// it; see [`State::ensure_project_identity`].
+    project_identity: RwLock<Option<super::project_identity::ProjectIdentity>>,
 }
 
 impl std::fmt::Debug for State {
@@ -102,6 +106,17 @@ impl State {
         let (memory_candidates, memory_ledger_origin) =
             Self::load_memory_candidate_ledger(&storage)?;
         let producer_reservations = Self::load_producer_reservation_ledger(&storage)?;
+        // Read-only: direct-mode commands (hooks included) never create the
+        // identity file. A corrupt file is reported, not fatal here, because
+        // every hook builds a `State`; without a readable identity only the
+        // folder-name id is accepted, which fails closed.
+        let project_identity = match super::project_identity::load(storage.base_path()) {
+            Ok(identity) => identity,
+            Err(error) => {
+                tracing::warn!("Ignoring the project identity: {error:#}");
+                None
+            }
+        };
 
         let state = Self {
             storage,
@@ -114,6 +129,7 @@ impl State {
             live_state: RwLock::new(live_state),
             config: RwLock::new(config),
             half_ended_sessions: std::sync::Mutex::new(HashMap::new()),
+            project_identity: RwLock::new(project_identity),
         };
         state.reconcile_accepted_run_memory_candidates()?;
         // Must follow candidate reconciliation: the log is cross-checked against
@@ -130,6 +146,25 @@ impl State {
 
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// The project's minted identity, if `.impulse/project.json` existed when
+    /// this `State` opened or was created since through
+    /// [`State::ensure_project_identity`].
+    pub fn project_identity(&self) -> Option<super::project_identity::ProjectIdentity> {
+        self.project_identity
+            .read()
+            .map(|identity| identity.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    /// Read `.impulse/project.json`, minting it first if it does not exist,
+    /// and remember it. Only `impulse-rs init` and daemon start call this.
+    pub fn ensure_project_identity(&self) -> Result<super::project_identity::ProjectIdentity> {
+        let root = self.canonical_project_root()?;
+        let identity = super::project_identity::load_or_create(self.storage.base_path(), &root)?;
+        *self.project_identity.write().map_err(lock_err)? = Some(identity.clone());
+        Ok(identity)
     }
 
     /// Take the project-wide lock every read-modify-write of shared state

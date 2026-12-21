@@ -13,6 +13,7 @@ mod memory_candidate;
 pub mod memory_record;
 pub mod persistence;
 mod producer_reservation;
+pub mod project_identity;
 pub mod session;
 
 pub use memory_candidate::MemoryCandidateDecisionError;

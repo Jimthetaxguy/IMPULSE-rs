@@ -909,7 +909,12 @@ fn is_untracked_impulse_runtime_artifact(path: &[u8]) -> bool {
             // result spills; an ungitignored `.impulse` would then report the
             // very tree the Builder is about to claim as dirty.
             | b".impulse/blackboard.db"
+            // ADR-0025 rule 1's project identity, which daemon start creates
+            // when it is missing: in a project whose `.impulse` is not
+            // gitignored that would otherwise dirty the canonical tree.
+            | b".impulse/project.json"
     ) || path.starts_with(b".impulse/GOVERNED_TASKS.tmp.")
+        || path.starts_with(b".impulse/project.json.tmp.")
         || path.starts_with(b".impulse/blackboard.db-")
         || path.starts_with(b".impulse/DESKTOP_GOVERNED_LIFECYCLE_OUTBOX.tmp-")
         || path.starts_with(b".impulse/PRODUCER_RESERVATIONS.tmp.")
@@ -3153,6 +3158,25 @@ mod tests {
         assert!(!is_impulse_memory_evidence_artifact(
             b".impulse/HISTORY.jsonl"
         ));
+    }
+
+    /// ADR-0025 rule 1: daemon start creates `.impulse/project.json`, so it
+    /// and its temp files must not dirty a project whose `.impulse` is not
+    /// gitignored, and `impulse init` gitignores them.
+    #[test]
+    fn project_identity_is_an_untracked_runtime_artifact() {
+        assert!(is_untracked_impulse_runtime_artifact(
+            b".impulse/project.json"
+        ));
+        assert!(is_untracked_impulse_runtime_artifact(
+            b".impulse/project.json.tmp.123.4.5"
+        ));
+        assert!(!is_untracked_impulse_runtime_artifact(
+            b".impulse/project.json.bak"
+        ));
+        let entries = crate::handlers::config::repo_runtime_gitignore_entries();
+        assert!(entries.contains(&".impulse/project.json"));
+        assert!(entries.contains(&".impulse/project.json.tmp.*"));
     }
 
     #[test]

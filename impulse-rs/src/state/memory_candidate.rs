@@ -74,7 +74,8 @@ pub enum MemoryCandidateDecisionError {
         candidate_id: String,
         committed_entries: u64,
     },
-    #[error("memory candidate decisions belong to project `{expected}`, not `{actual}`")]
+    /// `expected` lists every accepted id, already quoted.
+    #[error("memory candidate decisions belong to project {expected}, not `{actual}`")]
     ProjectMismatch { expected: String, actual: String },
 }
 
@@ -491,8 +492,10 @@ impl State {
         project_id: &str,
     ) -> Result<Vec<AcceptedRunMemoryCandidate>> {
         // Reuse the governed-task project boundary instead of independently
-        // reconstructing project identity in the projection layer.
-        let _ = self.list_governed_tasks(project_id)?;
+        // reconstructing project identity in the projection layer. Either
+        // accepted id resolves to the one candidates are stored under.
+        let project_id = self.resolve_project_id(project_id)?;
+        let project_id = project_id.as_str();
         let ledger = self
             .memory_candidates
             .lock()
@@ -521,7 +524,8 @@ impl State {
         project_id: &str,
     ) -> Result<MemoryCandidateReviewSnapshot> {
         // Same project boundary as `list_accepted_run_memory_candidates`.
-        let _ = self.list_governed_tasks(project_id)?;
+        let project_id = self.resolve_project_id(project_id)?;
+        let project_id = project_id.as_str();
         let on_disk = MemoryCandidateLedger::load(self.storage())?;
         let mut candidates = on_disk
             .candidates
@@ -558,20 +562,26 @@ impl State {
     /// which is not recoverable from the ledger alone.
     pub fn decide_memory_candidate(
         &self,
-        input: MemoryCandidateDecisionInput,
+        mut input: MemoryCandidateDecisionInput,
         authentication: OperatorAuthentication,
         now: &str,
     ) -> Result<MemoryCandidateDecisionOutcome> {
         input
             .validate()
             .context("Invalid memory candidate decision")?;
-        let expected_project = self.governed_project_id();
-        if input.project_id != expected_project {
-            return Err(MemoryCandidateDecisionError::ProjectMismatch {
-                expected: expected_project,
-                actual: input.project_id,
+        // Either accepted project id (ADR-0025 rule 1); the decision is
+        // recorded under the folder-name id, so a replay that names the
+        // project the other way matches the recorded decision.
+        let expected_project = self.accepted_project_ids();
+        match expected_project.resolve(&input.project_id) {
+            Some(storage_id) => input.project_id = storage_id.to_string(),
+            None => {
+                return Err(MemoryCandidateDecisionError::ProjectMismatch {
+                    expected: expected_project.to_string(),
+                    actual: input.project_id,
+                }
+                .into())
             }
-            .into());
         }
 
         let mut ledger = self
@@ -1711,6 +1721,69 @@ pub(in crate::state) mod tests {
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("belong to project"));
+    }
+
+    /// ADR-0025 rule 1: the review queue and a decision accept the minted
+    /// project id as well as the folder-name id, and the decision is recorded
+    /// under the folder-name id, so a replay naming the project either way
+    /// is the same decision.
+    #[test]
+    fn test_review_and_decision_accept_the_minted_project_id() {
+        let (_root, state, candidate_id) = state_with_candidate();
+        let minted = state
+            .ensure_project_identity()
+            .unwrap()
+            .project_id()
+            .as_str()
+            .to_string();
+        let legacy = state.governed_project_id();
+
+        let snapshot = state.memory_candidate_review_snapshot(&minted).unwrap();
+        assert_eq!(snapshot.project_id, legacy);
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert_eq!(
+            state
+                .list_accepted_run_memory_candidates(&minted)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut input = promote(&candidate_id, "decide-by-minted", 0);
+        input.project_id = minted.clone();
+        let outcome = state
+            .decide_memory_candidate(
+                input.clone(),
+                OperatorAuthentication::Declared,
+                "2026-12-21T10:00:00Z",
+            )
+            .unwrap();
+        assert!(!outcome.replayed);
+        input.project_id = legacy.clone();
+        let replay = state
+            .decide_memory_candidate(
+                input,
+                OperatorAuthentication::Declared,
+                "2026-12-21T10:00:00Z",
+            )
+            .unwrap();
+        assert!(replay.replayed);
+
+        let mut wrong = promote(&candidate_id, "decide-wrong", 1);
+        wrong.project_id = "some-other-project".to_string();
+        let error = format!(
+            "{:#}",
+            state
+                .decide_memory_candidate(
+                    wrong,
+                    OperatorAuthentication::Declared,
+                    "2026-12-21T10:00:00Z",
+                )
+                .unwrap_err()
+        );
+        assert!(error.contains("belong to project"), "{error}");
+        assert!(error.contains(&legacy), "{error}");
+        assert!(error.contains(&minted), "{error}");
     }
 
     #[test]

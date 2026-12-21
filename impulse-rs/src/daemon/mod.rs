@@ -356,6 +356,18 @@ impl Daemon {
             let _ = tokio::fs::remove_file(&pid_path).await;
         }
 
+        // ADR-0025 rule 1: the first daemon start for a project without a
+        // minted id creates `.impulse/project.json`. Not fatal: without it the
+        // daemon still answers to the folder-name id, as before.
+        match self.config.state.ensure_project_identity() {
+            Ok(identity) => tracing::info!(
+                "Project id {} ({})",
+                identity.project_id(),
+                identity.label()
+            ),
+            Err(error) => tracing::warn!("Could not create the project identity: {error:#}"),
+        }
+
         // No other daemon serves this project, so reservations still open on
         // disk were left by a run that died before writing its receipt.
         self.config

@@ -131,11 +131,27 @@ and idempotency request ID; process exit and review/acceptance remain independen
 | Request | Data | Since | Description |
 |---------|------|-------|-------------|
 | `Ping` | — | v1 | Health check, returns `Ok` |
-| `Status` | — | v1 | Returns session count, active count, protocol version |
+| `Status` | — | v1 | Returns session count, active count, protocol version, `project` |
 | `CreateSession` | `{name, platform?}` | v1 | Create a new session |
 | `EndSession` | `{session_id, summary}` | v1 | End session with summary |
 | `GetSession` | `{session_id}` | v1 | Get details for a specific session |
 | `ListSessions` | — | v1 | Returns array of session objects |
+
+`Status` also carries an additive `project` field (no protocol version change): the minted
+project identity from `.impulse/project.json` (ADR-0025 rule 1), or `null` when the file does not
+exist. The daemon creates the file at start if it is missing, and `impulse-rs init` creates it too.
+
+```json
+{"sessions": 0, "active": 0, "protocol_version": 11,
+ "project": {"id": "019b4a3e-8c2d-7f10-9a6b-0123456789ab", "label": "my-repo",
+             "legacy_id": "my-repo", "root_moved": false}}
+```
+
+`root_moved` is true when the project root's path no longer hashes to the one recorded when the id
+was minted: the folder was moved or renamed, or this is a copy that shares the original's id. It is
+reported, not enforced. Requests that carry a `project_id` (governed tasks, memory review,
+blackboard reads) accept either the minted `id` or the folder-name id; records are still stored
+under the folder-name id, and a mismatch error names both accepted values.
 
 #### Examples
 

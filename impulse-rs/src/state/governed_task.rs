@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::project_identity::AcceptedProjectIds;
 use super::State;
 use crate::loop_contract::{
     canonical_json, LoopContract, LoopObservation, LoopReport, LoopTermination, LoopTrip,
@@ -51,7 +52,8 @@ pub enum GovernedTaskStateError {
     NotFound(GovernedTaskId),
     #[error("governed task `{0}` is already registered under another request")]
     AlreadyExists(GovernedTaskId),
-    #[error("governed task project mismatch: expected `{expected}`, received `{received}`")]
+    /// `expected` lists every accepted id, already quoted (`` `a` or `b` ``).
+    #[error("governed task project mismatch: expected {expected}, received `{received}`")]
     ProjectMismatch { expected: String, received: String },
     #[error("governed task workspace mismatch: expected `{expected}`, received `{received}`")]
     WorkspaceMismatch { expected: String, received: String },
@@ -177,7 +179,10 @@ impl GovernedTaskLedger {
     }
 
     fn validate(&self, storage: &Storage) -> Result<()> {
-        let expected_project = governed_project_id_for_storage(storage);
+        // Records are written under the folder-name id (ADR-0025 rule 1, first
+        // step), so a stored task must carry exactly that id.
+        let expected_project =
+            AcceptedProjectIds::new(governed_project_id_for_storage(storage), None);
 
         for (task_id, task) in &self.tasks {
             if task_id != &task.id {
@@ -345,8 +350,10 @@ impl State {
         mut registration: GovernedTaskRegistration,
     ) -> Result<GovernedTaskRun> {
         registration.validate()?;
-        let expected_project = self.governed_project_id();
-        require_project(&expected_project, &registration.project_id)?;
+        // Either project id is accepted; the record is stored under the
+        // folder-name id, and normalizing before fingerprinting makes a retry
+        // that names the project the other way an idempotent replay.
+        registration.project_id = self.resolve_project_id(&registration.project_id)?;
         registration.workspace_root =
             self.canonical_governed_workspace(&registration.workspace_root)?;
         let request_fingerprint = fingerprint_request(&registration)
@@ -459,13 +466,14 @@ impl State {
     /// assert its own provenance.
     pub fn mutate_governed_task_authenticated(
         &self,
-        request: GovernedTaskMutationRequest,
+        mut request: GovernedTaskMutationRequest,
         operator_authentication: OperatorAuthentication,
     ) -> Result<GovernedTaskRun> {
+        // Normalized before fingerprinting, as in registration.
+        let expected_project = self.accepted_project_ids();
+        request.project_id = require_project(&expected_project, &request.project_id)?;
         let request_fingerprint = fingerprint_mutation_operation(&request)
             .context("Failed to fingerprint governed task mutation")?;
-        let expected_project = self.governed_project_id();
-        require_project(&expected_project, &request.project_id)?;
         let mut ledger = self
             .governed_tasks
             .lock()
@@ -607,7 +615,7 @@ impl State {
         project_id: &str,
         task_id: &GovernedTaskId,
     ) -> Result<Option<GovernedTaskRun>> {
-        require_project(&self.governed_project_id(), project_id)?;
+        self.resolve_project_id(project_id)?;
         let ledger = self
             .governed_tasks
             .lock()
@@ -616,7 +624,7 @@ impl State {
     }
 
     pub fn list_governed_tasks(&self, project_id: &str) -> Result<Vec<GovernedTaskRun>> {
-        require_project(&self.governed_project_id(), project_id)?;
+        self.resolve_project_id(project_id)?;
         let ledger = self
             .governed_tasks
             .lock()
@@ -634,8 +642,33 @@ impl State {
         Ok(ledger.tasks.values().cloned().collect())
     }
 
+    /// The folder-name project id: the id records are stored under, and the
+    /// one clients send today. See [`State::accepted_project_ids`].
     pub(crate) fn governed_project_id(&self) -> String {
         governed_project_id_for_storage(self.storage())
+    }
+
+    /// The ids a request may name this project by: the folder-name id and,
+    /// when `.impulse/project.json` exists, the minted `ProjectId`
+    /// (ADR-0025 rule 1). Records are still written under the folder-name id.
+    pub(crate) fn accepted_project_ids(&self) -> AcceptedProjectIds {
+        AcceptedProjectIds::new(
+            self.governed_project_id(),
+            self.project_identity()
+                .map(|identity| identity.project_id().clone()),
+        )
+    }
+
+    /// Map a request's project id, by either accepted value, to the id records
+    /// are stored under, or refuse it with a [`GovernedTaskStateError::ProjectMismatch`]
+    /// that names every accepted value.
+    pub(crate) fn resolve_project_id(&self, received: &str) -> Result<String> {
+        require_project(&self.accepted_project_ids(), received)
+    }
+
+    /// The canonical project root: the directory holding `.impulse`.
+    pub(crate) fn canonical_project_root(&self) -> Result<PathBuf> {
+        canonical_governed_project_root(self.storage())
     }
 
     fn canonical_governed_workspace(&self, received: &str) -> Result<String> {
@@ -1268,15 +1301,17 @@ pub(crate) fn require_current_lease_generation(
     .into())
 }
 
-fn require_project(expected: &str, received: &str) -> Result<()> {
-    if expected != received {
-        return Err(GovernedTaskStateError::ProjectMismatch {
+/// Accept `received` if it names this project by any accepted id, returning
+/// the id records are stored under.
+fn require_project(expected: &AcceptedProjectIds, received: &str) -> Result<String> {
+    match expected.resolve(received) {
+        Some(storage_id) => Ok(storage_id.to_string()),
+        None => Err(GovernedTaskStateError::ProjectMismatch {
             expected: expected.to_string(),
             received: received.to_string(),
         }
-        .into());
+        .into()),
     }
-    Ok(())
 }
 
 fn fingerprint_request<T: Serialize>(request: &T) -> Result<String> {
@@ -3388,6 +3423,103 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(unchanged.revision, 0);
         assert_eq!(unchanged.events.len(), 1);
+    }
+
+    /// ADR-0025 rule 1: once `.impulse/project.json` exists, a request may
+    /// name the project by its minted id or its folder-name id; records are
+    /// still stored under the folder-name id, and anything else is refused
+    /// with both accepted values named.
+    #[test]
+    fn minted_and_folder_name_project_ids_are_both_accepted() {
+        let (_root, state) = state();
+        // Before the identity exists, only the folder-name id is accepted.
+        assert!(state.project_identity().is_none());
+        let minted_before = "019b4a3e-8c2d-7f10-9a6b-0123456789ab";
+        assert!(state
+            .list_governed_tasks(minted_before)
+            .unwrap_err()
+            .to_string()
+            .contains("project mismatch"));
+
+        let identity = state.ensure_project_identity().unwrap();
+        let minted = identity.project_id().as_str().to_string();
+        assert_eq!(identity.legacy_id(), "impulse-test");
+
+        let mut by_minted = registration(&state, "register-by-minted-id");
+        by_minted.project_id = minted.clone();
+        let registered = state.register_governed_task(by_minted.clone()).unwrap();
+        assert_eq!(registered.project_id, "impulse-test");
+        // A retry naming the project the other way is the same request.
+        let mut by_legacy = by_minted;
+        by_legacy.project_id = "impulse-test".to_string();
+        let replayed = state.register_governed_task(by_legacy).unwrap();
+        assert_eq!(replayed.id, registered.id);
+        assert_eq!(replayed.revision, registered.revision);
+
+        for id in [minted.as_str(), "impulse-test"] {
+            assert_eq!(state.list_governed_tasks(id).unwrap().len(), 1);
+            assert!(state
+                .get_governed_task(id, &registered.id)
+                .unwrap()
+                .is_some());
+        }
+
+        let mut running = mutation(
+            &registered,
+            "running-by-minted-id",
+            GovernedTaskMutation::MarkRunning {
+                actor: actor(GovernedActorKind::System, "desktop"),
+            },
+        );
+        running.project_id = minted.clone();
+        let mutated = state.mutate_governed_task(running.clone()).unwrap();
+        assert_eq!(mutated.project_id, "impulse-test");
+        assert_eq!(mutated.revision, 1);
+        // Replayed with the folder-name id: same receipt, no second event.
+        running.project_id = "impulse-test".to_string();
+        let replayed = state.mutate_governed_task(running).unwrap();
+        assert_eq!(replayed.revision, 1);
+
+        // The ledger on disk reloads: stored records carry the folder-name id.
+        let reopened = State::new(state.storage().base_path().to_path_buf()).unwrap();
+        assert_eq!(reopened.project_identity(), Some(identity.clone()));
+        assert_eq!(reopened.list_governed_tasks(&minted).unwrap().len(), 1);
+
+        let error = state
+            .list_governed_tasks("another-project")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("project mismatch"), "{error}");
+        assert!(error.contains("`impulse-test`"), "{error}");
+        assert!(error.contains(&minted), "{error}");
+        assert!(state
+            .list_governed_tasks(minted_before)
+            .unwrap_err()
+            .to_string()
+            .contains("project mismatch"));
+    }
+
+    /// `State::new` (every direct-mode command) only reads the identity file.
+    #[test]
+    fn opening_state_never_creates_the_project_identity() {
+        let (_root, state) = state();
+        let path = crate::state::project_identity::identity_path(state.storage().base_path());
+        assert!(!path.exists());
+        let _ = state.list_governed_tasks("impulse-test").unwrap();
+        let _ = state
+            .memory_candidate_review_snapshot("impulse-test")
+            .unwrap();
+        let reopened = State::new(state.storage().base_path().to_path_buf()).unwrap();
+        assert!(reopened.project_identity().is_none());
+        assert!(!path.exists());
+
+        // A corrupt file does not stop `State::new`; only the folder-name id
+        // is accepted then, and the file is left alone.
+        std::fs::write(&path, b"{oops").unwrap();
+        let with_corrupt = State::new(state.storage().base_path().to_path_buf()).unwrap();
+        assert!(with_corrupt.project_identity().is_none());
+        assert!(with_corrupt.ensure_project_identity().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{oops");
     }
 
     #[test]

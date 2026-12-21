@@ -1444,10 +1444,34 @@ pub(crate) async fn handle_status(state: &SharedState) -> DaemonResponse {
                 "sessions": sessions.len(),
                 "active": sessions.iter().filter(|s| s.status == crate::state::SessionStatus::Active).count(),
                 "protocol_version": PROTOCOL_VERSION,
+                "project": project_status(state),
             }),
         },
         Err(e) => respond_err(e),
     }
+}
+
+/// The additive `project` block of `Status` (ADR-0025 rule 1): the minted id,
+/// its label, the folder-name id records are stored under, and whether the
+/// root moved since the id was minted. `null` when there is no
+/// `.impulse/project.json`.
+fn project_status(state: &SharedState) -> serde_json::Value {
+    let Some(identity) = state.project_identity() else {
+        return serde_json::Value::Null;
+    };
+    // A root that cannot be canonicalized now is not where the id was minted.
+    let root_moved = match state.canonical_project_root() {
+        Ok(root) => {
+            identity.root_status(&root) == crate::state::project_identity::RootStatus::Moved
+        }
+        Err(_) => true,
+    };
+    serde_json::json!({
+        "id": identity.project_id(),
+        "label": identity.label(),
+        "legacy_id": identity.legacy_id(),
+        "root_moved": root_moved,
+    })
 }
 
 pub(crate) async fn handle_session_request(

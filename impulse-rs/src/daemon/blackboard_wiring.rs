@@ -39,12 +39,16 @@ pub(crate) const MAX_CONCURRENT_READS: usize = 4;
 
 static READ_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_READS);
 
-fn require_this_project(state: &SharedState, project_id: &str) -> Result<()> {
-    let expected = state.governed_project_id();
-    if project_id != expected {
-        bail!("project_id {project_id:?} is not this daemon's project; it serves {expected:?}");
+/// Accept either project id (ADR-0025 rule 1) and return the folder-name id
+/// the blackboard is read under.
+fn require_this_project(state: &SharedState, project_id: &str) -> Result<String> {
+    let expected = state.accepted_project_ids();
+    match expected.resolve(project_id) {
+        Some(storage_id) => Ok(storage_id.to_string()),
+        None => {
+            bail!("project_id {project_id:?} is not this daemon's project; it serves {expected}")
+        }
     }
-    Ok(())
 }
 
 async fn list_entries(
@@ -57,10 +61,10 @@ async fn list_entries(
         .context("blackboard read slots closed")?;
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
-        require_this_project(&state, &request.project_id)?;
+        let project_id = require_this_project(&state, &request.project_id)?;
         crate::blackboard::inspect::list(
             state.storage().base_path(),
-            &request.project_id,
+            &project_id,
             &request,
             crate::blackboard::unix_now(),
         )
@@ -79,10 +83,10 @@ async fn read_entry(
         .context("blackboard read slots closed")?;
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
-        require_this_project(&state, &request.project_id)?;
+        let project_id = require_this_project(&state, &request.project_id)?;
         crate::blackboard::inspect::read(
             state.storage().base_path(),
-            &request.project_id,
+            &project_id,
             &request,
             crate::blackboard::unix_now(),
         )
@@ -215,6 +219,29 @@ mod tests {
             err_message(handle_blackboard_request(read_request("someone-else", "k"), &state).await);
         assert!(message.contains("not this daemon's project"), "{message}");
         assert!(!crate::blackboard::db_path(state.storage().base_path()).exists());
+    }
+
+    /// ADR-0025 rule 1: the minted project id reads the same blackboard, and
+    /// a refusal names both accepted ids.
+    #[tokio::test]
+    async fn test_the_minted_project_id_is_accepted() {
+        let (_dir, state) = state();
+        let legacy = state.governed_project_id();
+        let minted = state
+            .ensure_project_identity()
+            .unwrap()
+            .project_id()
+            .to_string();
+        let page: BlackboardEntryPage = serde_json::from_value(ok_result(
+            handle_blackboard_request(list_request(&minted), &state).await,
+        ))
+        .unwrap();
+        assert!(!page.present);
+        assert_eq!(page.project_id, legacy);
+        let message =
+            err_message(handle_blackboard_request(list_request("someone-else"), &state).await);
+        assert!(message.contains(&legacy), "{message}");
+        assert!(message.contains(&minted), "{message}");
     }
 
     #[tokio::test]

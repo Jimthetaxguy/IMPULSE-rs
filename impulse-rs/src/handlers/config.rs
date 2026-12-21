@@ -52,9 +52,10 @@ pub fn handle_config(
 ///
 /// Creates the `.impulse/` directory structure including `LIVE_STATE.json`,
 /// `GENOME.md`, `config.json`, context dirs, external tools dir, and the
-/// capabilities manifest. Running it again on an initialized project is safe:
-/// the three state files are seeded only when absent, so recorded decisions,
-/// settings, and live sessions survive.
+/// capabilities manifest, and mints `project.json` (ADR-0025 rule 1). Running
+/// it again on an initialized project is safe: the three state files and the
+/// project identity are created only when absent, so recorded decisions,
+/// settings, live sessions and the project's id survive.
 pub fn handle_init(state: &Arc<state::State>, impulse_dir: &Path) -> Result<()> {
     let storage = state.storage();
     for (name, seeded) in [
@@ -75,6 +76,11 @@ pub fn handle_init(state: &Arc<state::State>, impulse_dir: &Path) -> Result<()> 
             println!("Kept existing {name}");
         }
     }
+    // ADR-0025 rule 1: mint the project's stable id, or keep the one already
+    // recorded. A corrupt `project.json` fails init rather than being replaced.
+    let identity = state
+        .ensure_project_identity()
+        .context("Failed to create the project identity (.impulse/project.json)")?;
     let _ = orchestration::ensure_context_dirs(state.storage().base_path())?;
     let config = state.config_snapshot()?;
     let external_tools_dir =
@@ -85,6 +91,11 @@ pub fn handle_init(state: &Arc<state::State>, impulse_dir: &Path) -> Result<()> 
     ensure_repo_runtime_ignores(impulse_dir)?;
     branding::print_banner();
     println!("Initialized at {:?}", state.storage().base_path());
+    println!(
+        "Project id: {} (label {})",
+        identity.project_id(),
+        identity.label()
+    );
     println!("External tools dir: {}", external_tools_dir.display());
     println!("Capabilities manifest: {}", manifest_path.display());
     Ok(())
@@ -140,6 +151,10 @@ const REPO_RUNTIME_GITIGNORE_ENTRIES: &[&str] = &[
     // ADR-0023's off-context blackboard and its SQLite sidecars.
     ".impulse/blackboard.db",
     ".impulse/blackboard.db-*",
+    // ADR-0025 rule 1's minted project id. Machine-local: a clone mints its
+    // own, and a daemon start that creates it must not dirty the tree.
+    ".impulse/project.json",
+    ".impulse/project.json.tmp.*",
 ];
 
 /// The runtime ignore entries `impulse init` writes, exposed so tests that
