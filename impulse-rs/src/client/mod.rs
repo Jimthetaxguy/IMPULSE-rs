@@ -677,6 +677,20 @@ impl DaemonClient {
         .await
     }
 
+    /// One cursor-paged slice of the project's governed tasks, newest first
+    /// (ADR-0025 rule 17, protocol v12).
+    pub async fn list_governed_tasks_page(
+        &self,
+        request: impulse_ops::task_listing::ListGovernedTasksPageRequest,
+    ) -> Result<impulse_ops::task_listing::GovernedTaskPage> {
+        self.governed_response(
+            DaemonRequest::ListGovernedTasksPage { request },
+            "list governed task page",
+            RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
     /// Read the accepted-run memory review queue and the ledger revision a
     /// decision must name (ADR-0020).
     pub async fn list_memory_candidates(
@@ -1301,6 +1315,13 @@ mod tests {
             DaemonRequest::Status,
             DaemonRequest::ListGovernedTasks {
                 project_id: "project-a".to_string(),
+            },
+            DaemonRequest::ListGovernedTasksPage {
+                request: impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                    project_id: "project-a".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
             },
             DaemonRequest::ListMemoryCandidates {
                 request: impulse_ops::memory_wiring::ListMemoryCandidatesRequest {

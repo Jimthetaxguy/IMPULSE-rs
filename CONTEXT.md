@@ -220,6 +220,9 @@ Unix socket.
 - **Blackboard wire:** protocol v11 adds read-only `ListBlackboardEntries` and
   `ReadBlackboardEntry` (ADR-0023 addendum), open to every connection class, refused for any
   `project_id` but the daemon's own, and never creating `blackboard.db` to answer.
+- **Task page wire:** protocol v12 adds read-only `ListGovernedTasksPage` (ADR-0025 rule 17):
+  at most 200 governed tasks newest first, with an opaque cursor for the next page.
+  `ListGovernedTasks` still returns every task.
 
 ### managed agent turn — `[code]`
 One exclusive, bounded use of the cached `ImpulseAgent`. Concurrent turns fail fast with typed

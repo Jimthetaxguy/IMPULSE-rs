@@ -146,7 +146,7 @@ Shared files that need explicit ownership include `Cargo.toml`, `Cargo.lock`, `A
 | Conflict resolution | `GetConflictHistory`, `ClearResolvedConflicts` | File-conflict history |
 | Agent pool | `GetAgentPool` | Sessions grouped by role |
 | Memory review | `ListMemoryCandidates`, `DecideMemoryCandidate` | Review queue and operator-only promote or dismiss (ADR-0020) |
-| Governed tasks | `RegisterGovernedTask`, `GetGovernedTask`, `ListGovernedTasks`, `MutateGovernedTask`, `SubmitGovernedClaim`, `RunGovernedVerification`, `RunGovernedSupervisorReview`, `PromoteGovernedOutcome`, `DiscardGovernedStagedWorktree` | Revisioned task state, profiled producers, staged-worktree promotion and discard, operator acceptance |
+| Governed tasks | `RegisterGovernedTask`, `GetGovernedTask`, `ListGovernedTasks`, `ListGovernedTasksPage`, `MutateGovernedTask`, `SubmitGovernedClaim`, `RunGovernedVerification`, `RunGovernedSupervisorReview`, `PromoteGovernedOutcome`, `DiscardGovernedStagedWorktree` | Revisioned task state, profiled producers, staged-worktree promotion and discard, operator acceptance |
 
 Assist responses use `AgentAssistResult` (`recommendations`, `pane_summaries`). Review, analyze, and summarize use `AgentSpecializedResult`.
 

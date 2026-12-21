@@ -630,8 +630,27 @@ impl State {
             .lock()
             .map_err(|error| anyhow::anyhow!("governed task ledger lock poisoned: {error}"))?;
         let mut tasks = ledger.tasks.values().cloned().collect::<Vec<_>>();
-        tasks.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        tasks.sort_by(impulse_ops::task_listing::listing_order);
         Ok(tasks)
+    }
+
+    /// One page of the project's governed tasks, in the same order as
+    /// [`Self::list_governed_tasks`] (ADR-0025 rule 17). Pages under the
+    /// ledger lock and clones only the tasks on the page.
+    pub fn list_governed_tasks_page(
+        &self,
+        request: &impulse_ops::task_listing::ListGovernedTasksPageRequest,
+    ) -> Result<impulse_ops::task_listing::GovernedTaskPage> {
+        require_project(&self.governed_project_id(), &request.project_id)?;
+        let ledger = self
+            .governed_tasks
+            .lock()
+            .map_err(|error| anyhow::anyhow!("governed task ledger lock poisoned: {error}"))?;
+        Ok(impulse_ops::task_listing::page_governed_tasks(
+            &request.project_id,
+            ledger.tasks.values(),
+            request,
+        )?)
     }
 
     pub(super) fn all_governed_tasks(&self) -> Result<Vec<GovernedTaskRun>> {
@@ -3373,6 +3392,68 @@ pub(crate) mod tests {
                 .review_state,
             GovernedReviewState::VerificationFailed
         );
+    }
+
+    #[test]
+    fn full_and_paged_listings_agree_on_tasks_with_the_same_timestamp() {
+        let (_root, state) = state();
+        for request_id in ["tie-a", "tie-b", "tie-c", "later"] {
+            state
+                .register_governed_task(registration(&state, request_id))
+                .unwrap();
+        }
+        {
+            // Registration stamps nanoseconds, so make the tie by hand, the way
+            // an imported or hand-built ledger could hold one.
+            let mut ledger = state.governed_tasks.lock().unwrap();
+            for task in ledger.tasks.values_mut() {
+                task.created_at = if task.id.as_str() == "task-later" {
+                    "2026-12-02T00:00:00Z".to_string()
+                } else {
+                    "2026-12-01T00:00:00Z".to_string()
+                };
+            }
+        }
+        let ids = |tasks: &[GovernedTaskRun]| {
+            tasks
+                .iter()
+                .map(|task| task.id.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        let full = state.list_governed_tasks("impulse-test").unwrap();
+        assert_eq!(
+            ids(&full),
+            ["task-later", "task-tie-c", "task-tie-b", "task-tie-a"]
+        );
+
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = state
+                .list_governed_tasks_page(
+                    &impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                        project_id: "impulse-test".to_string(),
+                        cursor: cursor.take(),
+                        limit: Some(1),
+                    },
+                )
+                .unwrap();
+            paged.extend(page.tasks);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(ids(&paged), ids(&full));
+        assert!(state
+            .list_governed_tasks_page(&impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                project_id: "another-project".to_string(),
+                cursor: None,
+                limit: None,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("project mismatch"));
     }
 
     #[test]

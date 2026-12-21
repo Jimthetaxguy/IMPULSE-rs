@@ -764,6 +764,9 @@ pub(crate) fn validate_request_fields(
     }
     if let DaemonRequest::GetGovernedTask { project_id, .. }
     | DaemonRequest::ListGovernedTasks { project_id }
+    | DaemonRequest::ListGovernedTasksPage {
+        request: impulse_ops::task_listing::ListGovernedTasksPageRequest { project_id, .. },
+    }
     | DaemonRequest::SubmitGovernedClaim {
         request: impulse_ops::governed_task::GovernedClaimRequest { project_id, .. },
     }
@@ -900,6 +903,7 @@ pub(crate) async fn process_request(
         DaemonRequest::RegisterGovernedTask { .. }
         | DaemonRequest::GetGovernedTask { .. }
         | DaemonRequest::ListGovernedTasks { .. }
+        | DaemonRequest::ListGovernedTasksPage { .. }
         | DaemonRequest::MutateGovernedTask { .. } => {
             handle_governed_task_request(request, &state, connection_class).await
         }
@@ -1112,6 +1116,10 @@ pub(crate) async fn handle_governed_task_request(
             DaemonRequest::ListGovernedTasks { project_id } => {
                 serde_json::to_value(state.list_governed_tasks(&project_id)?)
                     .context("Failed to serialize governed task list")
+            }
+            DaemonRequest::ListGovernedTasksPage { request } => {
+                serde_json::to_value(state.list_governed_tasks_page(&request)?)
+                    .context("Failed to serialize governed task page")
             }
             DaemonRequest::MutateGovernedTask { request } => {
                 // ADR-0018: acceptance is provenance-enforced. An operator

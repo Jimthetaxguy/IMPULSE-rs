@@ -16,7 +16,7 @@ mod tests {
     use super::super::handlers::{
         handle_delegation_request, handle_governed_task_request, handle_guard_request,
         handle_ops_request, handle_plugin_request, handle_session_request, handle_status,
-        handle_steward_request,
+        handle_steward_request, validate_request_fields,
     };
 
     /// Test DaemonRequest serialization/deserialization
@@ -1146,6 +1146,136 @@ mod tests {
         };
         let tasks: Vec<GovernedTaskRun> = serde_json::from_value(result).unwrap();
         assert_eq!(tasks, vec![running]);
+    }
+
+    #[tokio::test]
+    async fn governed_task_page_walks_the_same_tasks_as_the_full_list_for_any_connection() {
+        use impulse_ops::governed_task::{GovernedTaskRegistration, GovernedTaskRun};
+        use impulse_ops::task_listing::{GovernedTaskPage, ListGovernedTasksPageRequest};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project_root = tmp.path().join("page-project");
+        let impulse_dir = project_root.join(".impulse");
+        std::fs::create_dir_all(&impulse_dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::State::new(impulse_dir).unwrap());
+        for index in 0..5 {
+            let registration = GovernedTaskRegistration::builder(
+                format!("page-register-{index}"),
+                format!("page-task-{index}"),
+                "page-project",
+                project_root.display().to_string(),
+                "exercise the paged listing",
+                "worker-1",
+                "codex",
+            )
+            .build()
+            .unwrap();
+            let registered = handle_governed_task_request(
+                DaemonRequest::RegisterGovernedTask { registration },
+                &state,
+                ConnectionClass::Operator,
+            )
+            .await;
+            assert!(matches!(registered, DaemonResponse::Ok { .. }));
+        }
+
+        let DaemonResponse::Ok { result } = handle_governed_task_request(
+            DaemonRequest::ListGovernedTasks {
+                project_id: "page-project".to_string(),
+            },
+            &state,
+            ConnectionClass::NonOperator,
+        )
+        .await
+        else {
+            panic!("expected full list success");
+        };
+        let full: Vec<GovernedTaskRun> = serde_json::from_value(result).unwrap();
+        assert_eq!(full.len(), 5);
+
+        let page_request =
+            |cursor: Option<String>, limit: Option<u32>| DaemonRequest::ListGovernedTasksPage {
+                request: ListGovernedTasksPageRequest {
+                    project_id: "page-project".to_string(),
+                    cursor,
+                    limit,
+                },
+            };
+
+        // A read: no operator capability needed. Pages of two walk all five.
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let request = page_request(cursor.take(), Some(2));
+            assert!(validate_request_fields(&request).is_ok());
+            let DaemonResponse::Ok { result } =
+                handle_governed_task_request(request, &state, ConnectionClass::NonOperator).await
+            else {
+                panic!("expected page success");
+            };
+            let page: GovernedTaskPage = serde_json::from_value(result).unwrap();
+            assert_eq!(page.project_id, "page-project");
+            assert!(page.tasks.len() <= 2);
+            pages += 1;
+            paged.extend(page.tasks);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3);
+        let ids = |tasks: &[GovernedTaskRun]| {
+            tasks
+                .iter()
+                .map(|task| task.id.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Same tasks in the same order as the unpaged list, as returned.
+        assert_eq!(ids(&paged), ids(&full));
+
+        for (request, needle) in [
+            (
+                page_request(None, Some(0)),
+                "limit must be between 1 and 200",
+            ),
+            (
+                page_request(None, Some(201)),
+                "limit must be between 1 and 200",
+            ),
+            (
+                page_request(Some("page-task-1".into()), None),
+                "cursor is not one this daemon issued",
+            ),
+            (
+                DaemonRequest::ListGovernedTasksPage {
+                    request: ListGovernedTasksPageRequest {
+                        project_id: "another-project".to_string(),
+                        cursor: None,
+                        limit: None,
+                    },
+                },
+                "another-project",
+            ),
+        ] {
+            let DaemonResponse::Error { message } =
+                handle_governed_task_request(request, &state, ConnectionClass::NonOperator).await
+            else {
+                panic!("expected a refusal containing {needle:?}");
+            };
+            assert!(message.contains(needle), "{message}");
+        }
+
+        assert!(
+            validate_request_fields(&DaemonRequest::ListGovernedTasksPage {
+                request: ListGovernedTasksPageRequest {
+                    project_id: "page\u{1b}project".to_string(),
+                    cursor: None,
+                    limit: None,
+                },
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test]
