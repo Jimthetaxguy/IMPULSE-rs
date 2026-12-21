@@ -133,7 +133,7 @@ impl DaemonClient {
     fn ok_result(&self, resp: DaemonResponse) -> Result<serde_json::Value, String> {
         match resp {
             DaemonResponse::Ok { result } => Ok(result),
-            DaemonResponse::Error { message } => Err(message),
+            DaemonResponse::Error { message, .. } => Err(message),
             DaemonResponse::Busy {
                 resource,
                 retry_after_ms,

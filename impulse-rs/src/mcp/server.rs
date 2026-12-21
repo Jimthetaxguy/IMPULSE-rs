@@ -866,7 +866,7 @@ mod tests {
         )
         .await;
         match daemon_denied {
-            crate::daemon::protocol::DaemonResponse::Error { message } => {
+            crate::daemon::protocol::DaemonResponse::Error { message, .. } => {
                 assert!(message.contains("Missing required capability"), "{message}");
             }
             other => panic!("expected a denied tool error, got {other:?}"),
@@ -884,7 +884,7 @@ mod tests {
         )
         .await;
         match daemon_bad_args {
-            crate::daemon::protocol::DaemonResponse::Error { message } => {
+            crate::daemon::protocol::DaemonResponse::Error { message, .. } => {
                 assert!(message.contains("Invalid parameters"), "{message}");
             }
             other => panic!("expected malformed arguments to fail, got {other:?}"),

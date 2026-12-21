@@ -223,6 +223,9 @@ Unix socket.
 - **Task page wire:** protocol v12 adds read-only `ListGovernedTasksPage` (ADR-0025 rule 17):
   at most 200 governed tasks newest first, with an opaque cursor for the next page.
   `ListGovernedTasks` still returns every task.
+- **Refusal wire:** protocol v13 adds an optional `refusal: {code, current_revision?}` to `Error`
+  (ADR-0025 rule 16) for revision conflicts, operator-class refusals, project mismatches, missing
+  records, and malformed requests. The message is unchanged; any other error omits the field.
 
 ### managed agent turn — `[code]`
 One exclusive, bounded use of the cached `ImpulseAgent`. Concurrent turns fail fast with typed

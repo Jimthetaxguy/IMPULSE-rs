@@ -47,6 +47,16 @@ fn validate_prefix(prefix: &str) -> Result<()> {
     Ok(())
 }
 
+/// A refused page limit, typed so the daemon answers it as an
+/// `InvalidRequest` refusal (ADR-0025 rule 16). The message is unchanged.
+fn invalid_limit(message: String) -> anyhow::Error {
+    impulse_ops::refusal::RefusalError::with_code(
+        impulse_ops::refusal::RefusalCode::InvalidRequest,
+        message,
+    )
+    .into()
+}
+
 /// One page of live entries in key order.
 pub fn list(
     impulse_dir: &Path,
@@ -54,7 +64,7 @@ pub fn list(
     request: &ListBlackboardEntriesRequest,
     now: i64,
 ) -> Result<BlackboardEntryPage> {
-    let limit = request.effective_limit().map_err(anyhow::Error::msg)? as usize;
+    let limit = request.effective_limit().map_err(invalid_limit)? as usize;
     if let Some(prefix) = request.prefix.as_deref() {
         validate_prefix(prefix)?;
     }
@@ -99,7 +109,7 @@ pub fn read(
     now: i64,
 ) -> Result<BlackboardReadResponse> {
     validate_key(&request.task_id)?;
-    let limit = request.effective_limit().map_err(anyhow::Error::msg)? as usize;
+    let limit = request.effective_limit().map_err(invalid_limit)? as usize;
     request
         .validate_json_pointer()
         .map_err(anyhow::Error::msg)?;

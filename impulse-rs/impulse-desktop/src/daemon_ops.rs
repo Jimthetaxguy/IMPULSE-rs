@@ -660,7 +660,13 @@ mod unix {
             // rejected, so it belongs in the message the cockpit already shows
             // rather than only in a log the operator never reads.
             match (capability_refusal, response) {
-                (Some(refusal), WorkbenchDaemonResponse::Error { message }) => {
+                (
+                    Some(refusal),
+                    WorkbenchDaemonResponse::Error {
+                        message,
+                        refusal: typed_refusal,
+                    },
+                ) => {
                     // Deliberately `Ok` carrying an `Error`, not `Err`. A
                     // completed exchange that carried a refusal is a terminal
                     // daemon verdict, not the ambiguous transport failure
@@ -669,8 +675,11 @@ mod unix {
                     // so an `Err` here would reconnect up to nine times to be
                     // refused identically each time. `ok_result` converts this
                     // into the caller's `Err` with the refusal text intact.
+                    // The typed refusal (ADR-0025 rule 16) still describes the
+                    // daemon's verdict, so it rides along unchanged.
                     Ok(WorkbenchDaemonResponse::Error {
                         message: Self::capability_refusal_message(&refusal, &message),
+                        refusal: typed_refusal,
                     })
                 }
                 (Some(refusal), response) => {
@@ -769,7 +778,7 @@ mod unix {
                 );
             }
             match serde_json::from_str::<WorkbenchDaemonResponse>(&line) {
-                Ok(WorkbenchDaemonResponse::Error { message }) => Ok(Some(message)),
+                Ok(WorkbenchDaemonResponse::Error { message, .. }) => Ok(Some(message)),
                 Ok(_) => Ok(None),
                 Err(error) => Err(format!("parse operator capability response: {error}")),
             }
@@ -1086,7 +1095,7 @@ mod unix {
         fn ok_result(response: WorkbenchDaemonResponse) -> Result<serde_json::Value, String> {
             match response {
                 WorkbenchDaemonResponse::Ok { result } => Ok(result),
-                WorkbenchDaemonResponse::Error { message } => Err(message),
+                WorkbenchDaemonResponse::Error { message, .. } => Err(message),
                 WorkbenchDaemonResponse::Busy {
                     resource,
                     retry_after_ms,
@@ -3033,6 +3042,7 @@ mod unix {
                         &mut stream,
                         &WorkbenchDaemonResponse::Error {
                             message: message.to_string(),
+                            refusal: None,
                         },
                     );
                 }
@@ -3116,6 +3126,7 @@ mod unix {
                         message: "request `RecordOperatorDecision` requires an operator-class \
                                   connection"
                             .to_string(),
+                        refusal: None,
                     },
                 );
                 listener.set_nonblocking(true).expect("nonblocking");

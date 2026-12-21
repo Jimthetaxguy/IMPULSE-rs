@@ -149,6 +149,19 @@ fn capability_refusal_warning(reason: &str) -> String {
     )
 }
 
+/// The error for a daemon `Error` response, displaying exactly `text`.
+///
+/// When the daemon attached a typed refusal (protocol v13, ADR-0025 rule 16)
+/// the error is an [`impulse_ops::refusal::RefusalError`], so a caller can
+/// match on the code with `error.downcast_ref::<RefusalError>()` instead of
+/// parsing the text. Without one it is the plain message error it always was.
+fn daemon_error(text: String, refusal: Option<impulse_ops::refusal::Refusal>) -> anyhow::Error {
+    match refusal {
+        Some(refusal) => anyhow::Error::new(impulse_ops::refusal::RefusalError::new(refusal, text)),
+        None => anyhow!(text),
+    }
+}
+
 fn daemon_busy_error(
     resource: impulse_ops::DaemonBusyResource,
     retry_after_ms: u64,
@@ -305,7 +318,7 @@ impl DaemonClient {
                     MAX_RESPONSE_SIZE,
                 )
                 .await?;
-                if let DaemonResponse::Error { message } = &presentation {
+                if let DaemonResponse::Error { message, .. } = &presentation {
                     // Not fatal — the request below still goes out and fails
                     // with the daemon's own typed authorization error — but it
                     // must not be silent. A capability that exists and is
@@ -320,7 +333,7 @@ impl DaemonClient {
         }
 
         let response = exchange_line(&mut writer, &mut reader, &request, MAX_RESPONSE_SIZE).await?;
-        let DaemonResponse::Error { message } = &response else {
+        let DaemonResponse::Error { message, .. } = &response else {
             return Ok(response);
         };
         let request_type = crate::daemon::protocol::request_type_name(&request);
@@ -347,7 +360,13 @@ impl DaemonClient {
         };
         Ok(
             match version_mismatch_message(request_type, daemon_version) {
-                Some(message) => DaemonResponse::Error { message },
+                // The daemon's own refusal (an invalid request) still holds.
+                Some(message) => match response {
+                    DaemonResponse::Error { refusal, .. } => {
+                        DaemonResponse::Error { message, refusal }
+                    }
+                    other => other,
+                },
                 None => response,
             },
         )
@@ -361,7 +380,7 @@ impl DaemonClient {
                 .get("pong")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)),
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Ping failed: {}", message)
             }
             _ => anyhow::bail!("Ping: unexpected response type"),
@@ -373,7 +392,7 @@ impl DaemonClient {
 
         match response {
             DaemonResponse::Ok { result } => Ok(result),
-            DaemonResponse::Error { message } => anyhow::bail!("Status failed: {}", message),
+            DaemonResponse::Error { message, .. } => anyhow::bail!("Status failed: {}", message),
             _ => anyhow::bail!("Status: unexpected response type"),
         }
     }
@@ -399,7 +418,7 @@ impl DaemonClient {
                     .to_string();
                 Ok((session_id, session_name))
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Create session failed: {}", message)
             }
             _ => anyhow::bail!("Create session: unexpected response type"),
@@ -419,7 +438,9 @@ impl DaemonClient {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Missing 'session_id' in response"))?
                 .to_string()),
-            DaemonResponse::Error { message } => anyhow::bail!("End session failed: {}", message),
+            DaemonResponse::Error { message, .. } => {
+                anyhow::bail!("End session failed: {}", message)
+            }
             _ => anyhow::bail!("End session: unexpected response type"),
         }
     }
@@ -434,7 +455,9 @@ impl DaemonClient {
 
         match response {
             DaemonResponse::Ok { .. } => Ok(()),
-            DaemonResponse::Error { message } => anyhow::bail!("Track file failed: {}", message),
+            DaemonResponse::Error { message, .. } => {
+                anyhow::bail!("Track file failed: {}", message)
+            }
             _ => anyhow::bail!("Track file: unexpected response type"),
         }
     }
@@ -456,7 +479,7 @@ impl DaemonClient {
                 has_conflict,
                 conflicting_sessions,
             } => Ok((has_conflict, conflicting_sessions)),
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Check conflict failed: {}", message)
             }
             _ => anyhow::bail!("Check conflict: unexpected response type"),
@@ -473,7 +496,9 @@ impl DaemonClient {
 
         match response {
             DaemonResponse::Ok { .. } => Ok(()),
-            DaemonResponse::Error { message } => anyhow::bail!("Track tool failed: {}", message),
+            DaemonResponse::Error { message, .. } => {
+                anyhow::bail!("Track tool failed: {}", message)
+            }
             _ => anyhow::bail!("Track tool: unexpected response type"),
         }
     }
@@ -486,7 +511,9 @@ impl DaemonClient {
                 let sessions = result.as_array().cloned().unwrap_or_default();
                 Ok(sessions)
             }
-            DaemonResponse::Error { message } => anyhow::bail!("List sessions failed: {}", message),
+            DaemonResponse::Error { message, .. } => {
+                anyhow::bail!("List sessions failed: {}", message)
+            }
             _ => anyhow::bail!("List sessions: unexpected response type"),
         }
     }
@@ -496,7 +523,9 @@ impl DaemonClient {
 
         match response {
             DaemonResponse::Ok { result } => Ok(result),
-            DaemonResponse::Error { message } => anyhow::bail!("Get session failed: {}", message),
+            DaemonResponse::Error { message, .. } => {
+                anyhow::bail!("Get session failed: {}", message)
+            }
             _ => anyhow::bail!("Get session: unexpected response type"),
         }
     }
@@ -542,7 +571,10 @@ impl DaemonClient {
         match response {
             DaemonResponse::Ok { result } => serde_json::from_value(result)
                 .with_context(|| format!("{operation}: invalid governed task response")),
-            DaemonResponse::Error { message } => anyhow::bail!("{operation} failed: {message}"),
+            DaemonResponse::Error { message, refusal } => Err(daemon_error(
+                format!("{operation} failed: {message}"),
+                refusal,
+            )),
             DaemonResponse::Busy {
                 resource,
                 retry_after_ms,
@@ -595,9 +627,10 @@ impl DaemonClient {
             DaemonResponse::Ok { result } => {
                 serde_json::from_value(result).context("get governed task: invalid daemon response")
             }
-            DaemonResponse::Error { message } => {
-                anyhow::bail!("get governed task failed: {message}")
-            }
+            DaemonResponse::Error { message, refusal } => Err(daemon_error(
+                format!("get governed task failed: {message}"),
+                refusal,
+            )),
             DaemonResponse::Busy {
                 resource,
                 retry_after_ms,
@@ -768,7 +801,7 @@ impl DaemonClient {
 
         match response {
             DaemonResponse::Ok { result } => Ok(result),
-            DaemonResponse::Error { message } => anyhow::bail!("Chat failed: {}", message),
+            DaemonResponse::Error { message, .. } => anyhow::bail!("Chat failed: {}", message),
             _ => anyhow::bail!("Chat: unexpected response type"),
         }
     }
@@ -803,7 +836,7 @@ impl DaemonClient {
                     anyhow::bail!("Agent assist failed: {}", response)
                 }
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Agent assist failed: {}", message)
             }
             DaemonResponse::Busy {
@@ -827,7 +860,7 @@ impl DaemonClient {
                         .context("Failed to parse conflict history response")?;
                 Ok(history)
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Get conflict history failed: {}", message)
             }
             _ => anyhow::bail!("Get conflict history: unexpected response type"),
@@ -859,7 +892,7 @@ impl DaemonClient {
                     anyhow::bail!("Agent review_code failed: {}", response)
                 }
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Agent review_code failed: {}", message)
             }
             DaemonResponse::Busy {
@@ -895,7 +928,7 @@ impl DaemonClient {
                     anyhow::bail!("Agent analyze_error failed: {}", response)
                 }
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Agent analyze_error failed: {}", message)
             }
             DaemonResponse::Busy {
@@ -931,7 +964,7 @@ impl DaemonClient {
                     anyhow::bail!("Agent summarize_pane failed: {}", response)
                 }
             }
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Agent summarize_pane failed: {}", message)
             }
             DaemonResponse::Busy {
@@ -951,7 +984,7 @@ impl DaemonClient {
                 .get("cleared")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)),
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 anyhow::bail!("Clear resolved conflicts failed: {}", message)
             }
             _ => anyhow::bail!("Clear resolved conflicts: unexpected response type"),
@@ -963,6 +996,93 @@ impl DaemonClient {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    /// Answer every connection's one request with `response`, for `connections`
+    /// connections.
+    async fn answer_with(
+        listener: tokio::net::UnixListener,
+        response: serde_json::Value,
+        connections: usize,
+    ) {
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            writer
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+        }
+    }
+
+    fn page_request() -> impulse_ops::task_listing::ListGovernedTasksPageRequest {
+        impulse_ops::task_listing::ListGovernedTasksPageRequest {
+            project_id: "impulse-test".to_string(),
+            cursor: None,
+            limit: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_typed_refusal_reaches_the_caller_with_its_message_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(answer_with(
+            listener,
+            serde_json::json!({"type": "Error", "data": {
+                "message": "governed task revision conflict: expected 1, current 4",
+                "refusal": {"code": "RevisionConflict", "current_revision": 4}
+            }}),
+            1,
+        ));
+
+        let error = DaemonClient::new(socket)
+            .list_governed_tasks_page(page_request())
+            .await
+            .expect_err("a refusal is an error");
+        server.await.unwrap();
+        assert_eq!(
+            error.to_string(),
+            "list governed task page failed: governed task revision conflict: expected 1, current 4"
+        );
+        let refusal = error
+            .downcast_ref::<impulse_ops::refusal::RefusalError>()
+            .expect("the refusal is typed");
+        assert_eq!(
+            refusal.code(),
+            impulse_ops::refusal::RefusalCode::RevisionConflict
+        );
+        assert_eq!(refusal.current_revision(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn test_an_error_without_a_refusal_is_the_plain_error_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("impulse.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(answer_with(
+            listener,
+            serde_json::json!({"type": "Error", "data": {"message": "disk full"}}),
+            1,
+        ));
+
+        let error = DaemonClient::new(socket)
+            .list_governed_tasks_page(page_request())
+            .await
+            .expect_err("an error response is an error");
+        server.await.unwrap();
+        assert_eq!(
+            error.to_string(),
+            "list governed task page failed: disk full"
+        );
+        assert!(error
+            .downcast_ref::<impulse_ops::refusal::RefusalError>()
+            .is_none());
+    }
 
     #[test]
     fn test_daemon_client_new_stores_path() {
@@ -1143,7 +1263,7 @@ mod tests {
             .await
             .unwrap();
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(message.starts_with("Failed to parse request:"), "{message}")
             }
             other => panic!("expected the daemon's own error, received {other:?}"),
@@ -1182,7 +1302,7 @@ mod tests {
 
     fn assert_raw_parse_error(response: DaemonResponse) {
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(message.starts_with("Failed to parse request:"), "{message}")
             }
             other => panic!("expected the daemon's own error, received {other:?}"),
@@ -1276,7 +1396,7 @@ mod tests {
         let client = DaemonClient::new(socket);
         let response = client.send(approval_request()).await.unwrap();
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(message.contains("operator-class"))
             }
             other => panic!("expected the daemon's typed refusal, received {other:?}"),

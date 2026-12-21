@@ -15,6 +15,8 @@ pub mod memory_wiring;
 pub mod operator_capability;
 /// ADR-0025 rule 1: minted project ids and `.impulse/project.json`.
 pub mod project_identity;
+/// ADR-0025 rule 16: typed refusals on the `Error` response.
+pub mod refusal;
 pub mod role_assignment;
 pub mod task_listing;
 
@@ -34,7 +36,9 @@ pub mod task_listing;
 /// `ReadBlackboardEntry` endpoints.
 /// v12 (ADR-0025 rule 17) adds the read-only `ListGovernedTasksPage`, a
 /// cursor-paged form of `ListGovernedTasks`.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 12;
+/// v13 (ADR-0025 rule 16) adds the optional `refusal` object (a typed code
+/// and, for a revision conflict, the current revision) to the `Error` response.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
@@ -168,6 +172,10 @@ pub enum WorkbenchDaemonResponse {
     },
     Error {
         message: String,
+        /// Present only on a known refusal (protocol v13, ADR-0025 rule 16).
+        /// Absent, the JSON is exactly what earlier versions sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<refusal::Refusal>,
     },
     Busy {
         resource: DaemonBusyResource,
@@ -1845,6 +1853,14 @@ mod tests {
                 "Error",
                 WorkbenchDaemonResponse::Error {
                     message: "no such task".into(),
+                    refusal: None,
+                },
+            ),
+            (
+                "Error",
+                WorkbenchDaemonResponse::Error {
+                    message: "stale".into(),
+                    refusal: Some(refusal::Refusal::revision_conflict(4)),
                 },
             ),
             (
@@ -1867,6 +1883,53 @@ mod tests {
             assert_eq!(json["type"], *tag);
             assert!(json["data"].is_object());
         }
+    }
+
+    #[test]
+    fn test_workbench_error_without_refusal_is_the_v12_wire_shape() {
+        // A v12 daemon's error still parses, with no refusal.
+        let old: WorkbenchDaemonResponse =
+            serde_json::from_str(r#"{"type":"Error","data":{"message":"no such task"}}"#).unwrap();
+        assert_eq!(
+            old,
+            WorkbenchDaemonResponse::Error {
+                message: "no such task".into(),
+                refusal: None,
+            }
+        );
+        // And an error with no refusal serializes exactly as v12 did.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"type":"Error","data":{"message":"no such task"}}"#
+        );
+    }
+
+    #[test]
+    fn test_workbench_error_carries_a_typed_refusal() {
+        let wire = r#"{"type":"Error","data":{"message":"governed task revision conflict: expected 1, current 3","refusal":{"code":"RevisionConflict","current_revision":3}}}"#;
+        let parsed: WorkbenchDaemonResponse = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            parsed,
+            WorkbenchDaemonResponse::Error {
+                message: "governed task revision conflict: expected 1, current 3".into(),
+                refusal: Some(refusal::Refusal::revision_conflict(3)),
+            }
+        );
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), wire);
+    }
+
+    #[test]
+    fn test_workbench_error_shape_without_the_refusal_field_ignores_it() {
+        // What a v12 client sees: a struct that knows only `message` still
+        // reads a v13 error with a refusal, because serde ignores the field.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "data")]
+        enum V12Response {
+            Error { message: String },
+        }
+        let wire = r#"{"type":"Error","data":{"message":"nope","refusal":{"code":"NotFound"}}}"#;
+        let V12Response::Error { message, .. } = serde_json::from_str(wire).unwrap();
+        assert_eq!(message, "nope");
     }
 
     #[test]

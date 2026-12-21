@@ -242,7 +242,7 @@ fn expect_ok<E: std::fmt::Display>(
 ) -> Result<serde_json::Value> {
     match response {
         Ok(DaemonResponse::Ok { result }) => Ok(result),
-        Ok(DaemonResponse::Error { message }) => anyhow::bail!("{what} failed: {message}"),
+        Ok(DaemonResponse::Error { message, .. }) => anyhow::bail!("{what} failed: {message}"),
         Ok(_) => anyhow::bail!("{what}: unexpected response from the daemon"),
         Err(e) => Err(daemon_failure(e)),
     }
@@ -1855,11 +1855,12 @@ mod tests {
     fn test_daemon_response_error_round_trip() {
         let resp = DaemonResponse::Error {
             message: "something failed".to_string(),
+            refusal: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let recovered: DaemonResponse = serde_json::from_str(&json).unwrap();
         match recovered {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert_eq!(message, "something failed");
             }
             other => panic!("Expected Error, got {:?}", other),

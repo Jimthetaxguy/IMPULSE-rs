@@ -26,7 +26,9 @@ use impulse_ops::memory_wiring::{
 
 use super::actor_provenance::ConnectionClass;
 use super::governed_wiring::require_operator_class;
-use super::protocol::{respond_err, respond_ok, DaemonRequest, DaemonResponse};
+use super::protocol::{
+    respond_err, respond_error_chain, respond_ok, DaemonRequest, DaemonResponse,
+};
 use crate::state::SharedState;
 
 async fn list_memory_candidates(
@@ -98,7 +100,7 @@ pub(crate) async fn handle_memory_review_request(
     };
     match result {
         Ok(response) => response,
-        Err(error) => respond_err(format!("{error:#}")),
+        Err(error) => respond_error_chain(&error),
     }
 }
 

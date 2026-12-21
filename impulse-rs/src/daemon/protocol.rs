@@ -261,6 +261,10 @@ pub enum DaemonResponse {
     },
     Error {
         message: String,
+        /// A known refusal's typed code (protocol v13, ADR-0025 rule 16).
+        /// Omitted when absent, so an unrecognized error's JSON is unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<impulse_ops::refusal::Refusal>,
     },
     Busy {
         resource: impulse_ops::DaemonBusyResource,
@@ -297,14 +301,47 @@ pub(crate) fn respond_ok<T: serde::Serialize>(value: &T) -> DaemonResponse {
         Ok(result) => DaemonResponse::Ok { result },
         Err(e) => DaemonResponse::Error {
             message: format!("serialize: {}", e),
+            refusal: None,
         },
     }
 }
 
-/// Shorthand for error response.
+/// Shorthand for an error response that carries no typed refusal.
 pub(crate) fn respond_err(msg: impl std::fmt::Display) -> DaemonResponse {
     DaemonResponse::Error {
         message: msg.to_string(),
+        refusal: None,
+    }
+}
+
+/// An error response carrying a typed refusal (ADR-0025 rule 16).
+pub(crate) fn respond_refused(
+    refusal: impulse_ops::refusal::Refusal,
+    msg: impl std::fmt::Display,
+) -> DaemonResponse {
+    DaemonResponse::Error {
+        message: msg.to_string(),
+        refusal: Some(refusal),
+    }
+}
+
+/// Answer a failed request with its `Display` message, attaching a typed
+/// refusal when anything in the error chain is one the daemon recognizes
+/// (see [`super::refusal::refusal_of`]). The message is exactly what
+/// `respond_err(error)` would have sent.
+pub(crate) fn respond_error(error: &anyhow::Error) -> DaemonResponse {
+    DaemonResponse::Error {
+        message: error.to_string(),
+        refusal: super::refusal::refusal_of(error),
+    }
+}
+
+/// [`respond_error`] with the whole context chain in the message (`{:#}`),
+/// exactly what `respond_err(format!("{error:#}"))` would have sent.
+pub(crate) fn respond_error_chain(error: &anyhow::Error) -> DaemonResponse {
+    DaemonResponse::Error {
+        message: format!("{error:#}"),
+        refusal: super::refusal::refusal_of(error),
     }
 }
 
@@ -376,7 +413,7 @@ mod tests {
     // ── PROTOCOL_VERSION ───────────────────────────────────────────────
 
     #[test]
-    fn test_protocol_version_is_twelve() {
+    fn test_protocol_version_is_thirteen() {
         // v7 (ADR-0018) adds PresentOperatorCapability and the operator-class
         // requirement on RecordOperatorDecision. v8 (ADR-0019) adds the
         // staged-worktree world scope: the MaterializeStagedWorktree /
@@ -389,7 +426,8 @@ mod tests {
         // the operator-class DecideMemoryCandidate. v11 (ADR-0023 addendum)
         // adds the read-only ListBlackboardEntries and ReadBlackboardEntry.
         // v12 (ADR-0025 rule 17) adds the read-only ListGovernedTasksPage.
-        assert_eq!(PROTOCOL_VERSION, 12);
+        // v13 (ADR-0025 rule 16) adds the optional typed `refusal` on Error.
+        assert_eq!(PROTOCOL_VERSION, 13);
     }
 
     #[test]
@@ -563,8 +601,9 @@ mod tests {
     fn test_respond_err_contains_message() {
         let resp = respond_err("something went wrong");
         match resp {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, refusal } => {
                 assert_eq!(message, "something went wrong");
+                assert_eq!(refusal, None);
             }
             other => panic!("expected Error, got {:?}", other),
         }
@@ -581,7 +620,7 @@ mod tests {
         }
         let resp = respond_err(CustomError);
         match resp {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert_eq!(message, "custom error: 42");
             }
             other => panic!("expected Error, got {:?}", other),
@@ -724,11 +763,71 @@ mod tests {
     fn test_daemon_response_error_roundtrip() {
         let resp = DaemonResponse::Error {
             message: "connection refused".into(),
+            refusal: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
+        // No refusal, no `refusal` key: the v12 wire shape exactly.
+        assert_eq!(
+            json,
+            r#"{"type":"Error","data":{"message":"connection refused"}}"#
+        );
         let parsed: DaemonResponse = serde_json::from_str(&json).unwrap();
         match parsed {
-            DaemonResponse::Error { message } => assert_eq!(message, "connection refused"),
+            DaemonResponse::Error { message, refusal } => {
+                assert_eq!(message, "connection refused");
+                assert_eq!(refusal, None);
+            }
+            other => panic!("expected Error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_daemon_response_error_with_refusal_roundtrip() {
+        let resp = DaemonResponse::Error {
+            message: "governed task revision conflict: expected 1, current 2".into(),
+            refusal: Some(impulse_ops::refusal::Refusal::revision_conflict(2)),
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "Error", "data": {
+                "message": "governed task revision conflict: expected 1, current 2",
+                "refusal": {"code": "RevisionConflict", "current_revision": 2}
+            }})
+        );
+        let parsed: DaemonResponse = serde_json::from_value(json).unwrap();
+        match parsed {
+            DaemonResponse::Error { refusal, .. } => assert_eq!(
+                refusal,
+                Some(impulse_ops::refusal::Refusal::revision_conflict(2))
+            ),
+            other => panic!("expected Error, got {:?}", other),
+        }
+        // The shared workbench type reads the same line.
+        let shared: impulse_ops::WorkbenchDaemonResponse = serde_json::to_value(&resp)
+            .and_then(serde_json::from_value)
+            .unwrap();
+        assert!(matches!(
+            shared,
+            impulse_ops::WorkbenchDaemonResponse::Error {
+                refusal: Some(impulse_ops::refusal::Refusal {
+                    code: impulse_ops::refusal::RefusalCode::RevisionConflict,
+                    current_revision: Some(2),
+                }),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_daemon_response_error_from_a_v12_daemon_still_parses() {
+        let parsed: DaemonResponse =
+            serde_json::from_str(r#"{"type":"Error","data":{"message":"old"}}"#).unwrap();
+        match parsed {
+            DaemonResponse::Error { message, refusal } => {
+                assert_eq!(message, "old");
+                assert_eq!(refusal, None);
+            }
             other => panic!("expected Error, got {:?}", other),
         }
     }
@@ -1180,6 +1279,13 @@ mod tests {
             },
             DaemonResponse::Error {
                 message: "boom".into(),
+                refusal: None,
+            },
+            DaemonResponse::Error {
+                message: "nope".into(),
+                refusal: Some(impulse_ops::refusal::Refusal::new(
+                    impulse_ops::refusal::RefusalCode::NotFound,
+                )),
             },
             DaemonResponse::Busy {
                 resource: impulse_ops::DaemonBusyResource::AgentTurn,
@@ -2090,6 +2196,7 @@ mod tests {
                 "Error",
                 DaemonResponse::Error {
                     message: "socket closed".into(),
+                    refusal: None,
                 },
             ),
             (

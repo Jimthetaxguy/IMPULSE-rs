@@ -373,7 +373,7 @@ mod tests {
         let parsed: DaemonResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             parsed,
-            DaemonResponse::Error { message } if message == "not found"
+            DaemonResponse::Error { message, .. } if message == "not found"
         ));
     }
 

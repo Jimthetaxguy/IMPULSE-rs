@@ -194,7 +194,7 @@ fn ok_from_response<T: DeserializeOwned>(response: DaemonResponse) -> T {
 
 fn error_message(response: &DaemonResponse) -> &str {
     match response {
-        DaemonResponse::Error { message } => message,
+        DaemonResponse::Error { message, .. } => message,
         other => panic!("expected an error response, received {other:?}"),
     }
 }

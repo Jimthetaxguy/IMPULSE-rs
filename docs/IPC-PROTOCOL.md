@@ -1,7 +1,7 @@
 # Impulse IPC Protocol
 
 > Unix domain socket protocol between Impulse daemon and clients (GUI, CLI `--daemon` mode).
-> **Protocol version: 12** — see [Version section](#protocol-version) for upgrade notes.
+> **Protocol version: 13** — see [Version section](#protocol-version) for upgrade notes.
 
 ---
 
@@ -38,7 +38,7 @@ Requests with no data omit the `data` field:
 
 ```json
 {"type": "Ok", "data": {"result": ...}}
-{"type": "Error", "data": {"message": "..."}}
+{"type": "Error", "data": {"message": "...", "refusal": {"code": "...", "current_revision": 3}}}
 {"type": "Busy", "data": {"resource": "agent_turn", "retry_after_ms": 250}}
 {"type": "AgentAssistResult", "data": { ... }}
 {"type": "ConflictCheck", "data": {"has_conflict": true, "conflicting_sessions": ["id1"]}}
@@ -52,7 +52,7 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **12** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **13** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
@@ -73,6 +73,12 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v12:** v13 (ADR-0025 rule 16) adds an optional `refusal` object to the `Error`
+response: a typed `code` (`RevisionConflict`, `Unauthorized`, `ProjectMismatch`, `NotFound`, or
+`InvalidRequest`) and, for a revision conflict, the `current_revision`. The `message` is unchanged,
+and an error without a known refusal has no `refusal` key, so its JSON is exactly what v12 sent. An
+older client ignores the field. No request changes.
 
 **Upgrading from v11:** v12 (ADR-0025 rule 17) adds `ListGovernedTasksPage`, a read-only request
 open to any connection that returns at most 200 governed tasks and a cursor for the next page.
@@ -258,7 +264,8 @@ breaking ties by task id, also descending (from v12; before it, tied tasks came 
 order). `limit` is 1 to 200 and defaults to 50. `next_cursor` is present only when more tasks
 follow; pass it back unchanged as `cursor`. A cursor names a position in that order, not a task, so
 a client keeps its place when tasks are registered while it pages. A limit out of range, or a
-cursor this daemon did not issue, is refused with an `Error` response.
+cursor this daemon did not issue, is refused with an `Error` response (from v13, with the
+`InvalidRequest` refusal code).
 
 The limit counts tasks, not bytes. Each task still carries its full event history, so a client
 reading long-running tasks should ask for a smaller page. ADR-0025 rule 17 also asks for paged
@@ -387,8 +394,9 @@ The verifier executes host-trusted project code, including Rust build scripts, p
 tests. Detached checkout, environment scrubbing, bounded timeouts, and process-group cleanup are not
 an OS sandbox. Governed Supervisor review uses an API runtime with exactly system+user messages,
 temperature zero, no tools, and no shared chat history. Generic external harness mode fails closed
-before spawning. CAS and transition failures currently use
-`Error { message }`; stable structured error codes/current-revision payloads remain future work.
+before spawning. Since v13 a
+revision (CAS) conflict carries the `RevisionConflict` refusal code and the current revision on its
+`Error`; transition failures are still a plain `Error { message }`.
 `ProjectOpsSnapshot.governed_tasks` is serde-defaulted for older snapshots, while
 `AgentRuntime.governed_task_id` and `governed_task_revision` carry runtime provenance.
 `ProjectOpsSnapshot.memory_candidates` is also serde-defaulted. It is a read-only projection from
@@ -621,7 +629,7 @@ All responses use the `DaemonResponse` enum.
 Contains the result as a JSON value. The structure depends on the request.
 
 ```json
-{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 12}}}
+{"type": "Ok", "data": {"result": {"sessions": 3, "active": 1, "protocol_version": 13}}}
 ```
 
 ### Error
@@ -629,6 +637,30 @@ Contains the result as a JSON value. The structure depends on the request.
 ```json
 {"type": "Error", "data": {"message": "session not found: abc123"}}
 ```
+
+From v13 (ADR-0025 rule 16), a known refusal also carries a `refusal` object. `message` is the same
+text it was before v13; `refusal` is omitted when the daemon does not recognize the error.
+
+```json
+{"type": "Error", "data": {
+  "message": "governed task revision conflict: expected 2, current 3",
+  "refusal": {"code": "RevisionConflict", "current_revision": 3}
+}}
+```
+
+| Code | Meaning | Raised by |
+|------|---------|-----------|
+| `RevisionConflict` | The named revision is stale; `current_revision` is the current one | Governed mutations and producer requests (`expected_revision`), memory decisions (`expected_ledger_revision`) |
+| `Unauthorized` | The request needs an operator-class connection, or the presented capability was rejected | Operator-class requests, `PresentOperatorCapability` |
+| `ProjectMismatch` | The request names a project this daemon does not serve | Governed-task, memory-review, and blackboard requests |
+| `NotFound` | The named record does not exist | A governed task, a memory candidate |
+| `InvalidRequest` | The request is malformed | Field validation, request contracts, unparseable or oversized lines, page limits and cursors |
+
+A client that does not know a code reads it as `Unrecognized` (`impulse_ops::refusal::RefusalCode`)
+rather than failing to parse the response. `DaemonClient` returns a refused governed, memory, or
+blackboard request as an `impulse_ops::refusal::RefusalError`, whose text is the same as before.
+Fenced writes, idempotency conflicts, workspace mismatches, invalid transitions, and every other
+failure stay plain `Error` responses.
 
 ### Busy
 
@@ -707,15 +739,27 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 
 ## Error Handling
 
-- Invalid JSON → `Error` response with parse details
-- Unknown request type → `Error` response
-- Handler failure → `Error` response with error message
+- Invalid JSON → `Error` response with parse details (`InvalidRequest` refusal from v13)
+- Unknown request type → `Error` response (`InvalidRequest` refusal from v13)
+- Known refusal → `Error` response with its message and a typed `refusal` (from v13)
+- Other handler failure → `Error` response with error message
 - Socket not found → client-side connection error (daemon not running)
 - Stale socket → daemon startup detects and cleans up (since v0.1, Loop 18)
 
 ---
 
 ## Changelog
+
+### v13 — Typed refusals
+
+Added 2026-12-21 (ADR-0025 rule 16):
+
+- Optional `refusal: {code, current_revision?}` on the `Error` response, with codes
+  `RevisionConflict`, `Unauthorized`, `ProjectMismatch`, `NotFound`, and `InvalidRequest`. The
+  message is unchanged and the field is omitted for any other error.
+- `impulse_ops::refusal` (`Refusal`, `RefusalCode`, `RefusalError`), shared by the daemon,
+  `DaemonClient`, and the workbench wire type.
+- `DaemonClient` returns a refused governed, memory, or blackboard request as a `RefusalError`.
 
 ### v12 — Paged governed-task listing
 

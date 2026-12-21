@@ -22,15 +22,18 @@
 //! may contain anything a command printed, so a client that puts it in front
 //! of a model must treat it as untrusted, as Ion's own wire layer does.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use impulse_ops::blackboard_wiring::{
     BlackboardEntryPage, BlackboardReadResponse, ListBlackboardEntriesRequest,
     ReadBlackboardEntryRequest,
 };
+use impulse_ops::refusal::{RefusalCode, RefusalError};
 
 use tokio::sync::Semaphore;
 
-use super::protocol::{respond_err, respond_ok, DaemonRequest, DaemonResponse};
+use super::protocol::{
+    respond_err, respond_error_chain, respond_ok, DaemonRequest, DaemonResponse,
+};
 use crate::state::SharedState;
 
 /// Blackboard lists and reads that may run on blocking threads at once;
@@ -45,9 +48,11 @@ fn require_this_project(state: &SharedState, project_id: &str) -> Result<String>
     let expected = state.accepted_project_ids();
     match expected.resolve(project_id) {
         Some(storage_id) => Ok(storage_id.to_string()),
-        None => {
-            bail!("project_id {project_id:?} is not this daemon's project; it serves {expected}")
-        }
+        None => Err(RefusalError::with_code(
+            RefusalCode::ProjectMismatch,
+            format!("project_id {project_id:?} is not this daemon's project; it serves {expected}"),
+        )
+        .into()),
     }
 }
 
@@ -111,7 +116,7 @@ pub(crate) async fn handle_blackboard_request(
     };
     match result {
         Ok(response) => response,
-        Err(error) => respond_err(format!("{error:#}")),
+        Err(error) => respond_error_chain(&error),
     }
 }
 
@@ -130,7 +135,7 @@ mod tests {
 
     fn err_message(response: DaemonResponse) -> String {
         match response {
-            DaemonResponse::Error { message } => message,
+            DaemonResponse::Error { message, .. } => message,
             other => panic!("expected Error, got {other:?}"),
         }
     }
