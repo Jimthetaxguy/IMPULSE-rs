@@ -359,13 +359,17 @@ impl Daemon {
         // ADR-0025 rule 1: the first daemon start for a project without a
         // minted id creates `.impulse/project.json`. Not fatal: without it the
         // daemon still answers to the folder-name id, as before.
-        match self.config.state.ensure_project_identity() {
-            Ok(identity) => tracing::info!(
+        // Off the async workers: creating it may wait (boundedly) for the
+        // project-state lock and runs one bounded `git` probe.
+        let identity_state = self.config.state.clone();
+        match tokio::task::spawn_blocking(move || identity_state.ensure_project_identity()).await {
+            Ok(Ok(identity)) => tracing::info!(
                 "Project id {} ({})",
                 identity.project_id(),
                 identity.label()
             ),
-            Err(error) => tracing::warn!("Could not create the project identity: {error:#}"),
+            Ok(Err(error)) => tracing::warn!("Could not create the project identity: {error:#}"),
+            Err(error) => tracing::warn!("Could not create the project identity: {error}"),
         }
 
         // No other daemon serves this project, so reservations still open on

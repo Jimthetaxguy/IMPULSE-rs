@@ -21,7 +21,7 @@ const LIVE_STATE_FILE: &str = "LIVE_STATE.json";
 /// How long a state update waits for another process's update to finish
 /// before failing. Generous: the longest holder appends and syncs one history
 /// line or one memory decision.
-const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const HISTORY_FILE: &str = "HISTORY.jsonl";
 const CONFLICTS_FILE: &str = "CONFLICTS.jsonl";
 
@@ -76,8 +76,18 @@ pub struct State {
     half_ended_sessions: std::sync::Mutex<HashMap<String, HistoryEntry>>,
     /// `.impulse/project.json` as read when this `State` opened, or as the
     /// daemon created it at start (ADR-0025 rule 1). `State::new` only reads
-    /// it; see [`State::ensure_project_identity`].
-    project_identity: RwLock<Option<super::project_identity::ProjectIdentity>>,
+    /// it; see [`State::ensure_project_identity`]. When the file exists but
+    /// could not be read or validated, the identity is `None` and the error
+    /// is kept for `Status`.
+    project_identity: RwLock<ProjectIdentitySlot>,
+}
+
+/// What this process knows of `.impulse/project.json`: the identity, or why
+/// an existing file could not be used. Both `None` means there is no file.
+#[derive(Debug, Clone, Default)]
+struct ProjectIdentitySlot {
+    identity: Option<super::project_identity::ProjectIdentity>,
+    error: Option<String>,
 }
 
 impl std::fmt::Debug for State {
@@ -111,10 +121,16 @@ impl State {
         // every hook builds a `State`; without a readable identity only the
         // folder-name id is accepted, which fails closed.
         let project_identity = match super::project_identity::load(storage.base_path()) {
-            Ok(identity) => identity,
+            Ok(identity) => ProjectIdentitySlot {
+                identity,
+                error: None,
+            },
             Err(error) => {
                 tracing::warn!("Ignoring the project identity: {error:#}");
-                None
+                ProjectIdentitySlot {
+                    identity: None,
+                    error: Some(format!("{error:#}")),
+                }
             }
         };
 
@@ -152,19 +168,50 @@ impl State {
     /// this `State` opened or was created since through
     /// [`State::ensure_project_identity`].
     pub fn project_identity(&self) -> Option<super::project_identity::ProjectIdentity> {
+        self.project_identity_slot().identity
+    }
+
+    /// Why there is no usable identity although one was looked for: the
+    /// file exists but could not be used (unreadable, not a regular file,
+    /// oversized or invalid), or creating it failed. As of when this `State`
+    /// opened or last tried to create it; `None` when the identity loaded or
+    /// there is simply no file.
+    pub fn project_identity_error(&self) -> Option<String> {
+        self.project_identity_slot().error
+    }
+
+    fn project_identity_slot(&self) -> ProjectIdentitySlot {
         self.project_identity
             .read()
-            .map(|identity| identity.clone())
+            .map(|slot| slot.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
     /// Read `.impulse/project.json`, minting it first if it does not exist,
     /// and remember it. Only `impulse-rs init` and daemon start call this.
+    /// It may wait for the project-state lock and run `git`, so async callers
+    /// run it on a blocking thread.
     pub fn ensure_project_identity(&self) -> Result<super::project_identity::ProjectIdentity> {
         let root = self.canonical_project_root()?;
-        let identity = super::project_identity::load_or_create(self.storage.base_path(), &root)?;
-        *self.project_identity.write().map_err(lock_err)? = Some(identity.clone());
-        Ok(identity)
+        let result = super::project_identity::load_or_create(self.storage.base_path(), &root);
+        let mut slot = self.project_identity.write().map_err(lock_err)?;
+        match result {
+            Ok(identity) => {
+                *slot = ProjectIdentitySlot {
+                    identity: Some(identity.clone()),
+                    error: None,
+                };
+                Ok(identity)
+            }
+            Err(error) => {
+                // Keep a previously loaded identity; record why this failed
+                // only when there is none.
+                if slot.identity.is_none() {
+                    slot.error = Some(format!("{error:#}"));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Take the project-wide lock every read-modify-write of shared state

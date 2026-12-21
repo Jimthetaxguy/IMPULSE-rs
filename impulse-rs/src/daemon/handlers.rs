@@ -1452,12 +1452,17 @@ pub(crate) async fn handle_status(state: &SharedState) -> DaemonResponse {
 }
 
 /// The additive `project` block of `Status` (ADR-0025 rule 1): the minted id,
-/// its label, the folder-name id records are stored under, and whether the
-/// root moved since the id was minted. `null` when there is no
-/// `.impulse/project.json`.
+/// its label, the folder-name id records are stored under *now*
+/// (`storage_id`, from the current folder), the folder-name id recorded when
+/// the id was minted (`origin_legacy_id`), and whether the root moved since.
+/// `null` when there is no `.impulse/project.json`; `{"error": ...}` alone
+/// when one exists but could not be used (or could not be created).
 fn project_status(state: &SharedState) -> serde_json::Value {
     let Some(identity) = state.project_identity() else {
-        return serde_json::Value::Null;
+        return match state.project_identity_error() {
+            Some(error) => serde_json::json!({ "error": error }),
+            None => serde_json::Value::Null,
+        };
     };
     // A root that cannot be canonicalized now is not where the id was minted.
     let root_moved = match state.canonical_project_root() {
@@ -1469,7 +1474,8 @@ fn project_status(state: &SharedState) -> serde_json::Value {
     serde_json::json!({
         "id": identity.project_id(),
         "label": identity.label(),
-        "legacy_id": identity.legacy_id(),
+        "storage_id": state.governed_project_id(),
+        "origin_legacy_id": identity.legacy_id(),
         "root_moved": root_moved,
     })
 }

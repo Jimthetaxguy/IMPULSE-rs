@@ -79,15 +79,23 @@ What remains is weaker than it should be in five places:
    was minted. The stored UUIDv7 is the identity; the hash is metadata, never used to identify the
    project. A current root that hashes differently tells Impulse the folder was moved, renamed, or
    copied (a copy shares the original's id), and the daemon reports that as `root_moved` in
-   `Status`. It is a fact for callers and refuses nothing. The file is created without replacing one
+   `Status`. It is a fact for callers and refuses nothing. Because copies share an id, routing by
+   `ProjectId` (rule 9) must use `root_moved` to tell an original from its copies rather than
+   trust the id alone. The file is created without replacing one
    another process wrote, a corrupt file is an error and is never overwritten, and direct-mode
    commands only read it.
 
    *Built so far (first step):* the file, the typed `ProjectId`, creation on `init` and daemon
    start, the `Status` report, and acceptance of either id on governed-task, memory-review, and
    blackboard requests. Records are still **written** under the folder-name id, because clients
-   still send it; writing under the `ProjectId` is a later step. `project.json` is machine-local and
-   gitignored by `init`, so a clone mints its own id.
+   still send it; writing under the `ProjectId` is a later step. `project.json` is machine-local:
+   `init` gitignores it, and whoever creates it (init or daemon start) also lists it in the
+   repository's `info/exclude` when the project is in a Git work tree, so a project whose
+   `.impulse/` is partly tracked does not commit it with `git add -A`. A fresh clone therefore has no
+   `project.json` and mints its own id at its first `init` or daemon start, unless someone commits
+   the file anyway (by force or with the ignore removed); then every clone shares the id and its
+   `origin_root_sha256`, and reports `root_moved`. A copied folder (as opposed to a clone) carries
+   the file and shares the id the same way.
 2. **Ids are typed and nest in one chain.** `impulse-ops` gains validated newtypes `ProjectId`,
    `WorkspaceId`, `SessionId`, `RuntimeInstanceId`, and `PaneId`, alongside `GovernedTaskId` and
    `AgentRoleId`, and the runtime kind keeps `AgentPlatformId`. The containment chain is: a
