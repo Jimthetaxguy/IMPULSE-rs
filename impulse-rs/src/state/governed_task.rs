@@ -641,13 +641,15 @@ impl State {
         &self,
         request: &impulse_ops::task_listing::ListGovernedTasksPageRequest,
     ) -> Result<impulse_ops::task_listing::GovernedTaskPage> {
-        require_project(&self.governed_project_id(), &request.project_id)?;
+        // Either id is accepted; the page echoes the storage id, like every
+        // other governed response.
+        let project_id = self.resolve_project_id(&request.project_id)?;
         let ledger = self
             .governed_tasks
             .lock()
             .map_err(|error| anyhow::anyhow!("governed task ledger lock poisoned: {error}"))?;
         Ok(impulse_ops::task_listing::page_governed_tasks(
-            &request.project_id,
+            &project_id,
             ledger.tasks.values(),
             request,
         )?)
@@ -3539,6 +3541,19 @@ pub(crate) mod tests {
 
         for id in [minted.as_str(), "impulse-test"] {
             assert_eq!(state.list_governed_tasks(id).unwrap().len(), 1);
+            // The paged listing (v12) accepts either id and echoes the
+            // storage id.
+            let page = state
+                .list_governed_tasks_page(
+                    &impulse_ops::task_listing::ListGovernedTasksPageRequest {
+                        project_id: id.to_string(),
+                        cursor: None,
+                        limit: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(page.project_id, "impulse-test");
+            assert_eq!(page.tasks.len(), 1);
             assert!(state
                 .get_governed_task(id, &registered.id)
                 .unwrap()
