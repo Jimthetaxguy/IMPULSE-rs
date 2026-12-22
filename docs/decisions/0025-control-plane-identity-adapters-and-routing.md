@@ -243,6 +243,27 @@ What remains is weaker than it should be in five places:
     environment or a broker socket, scoped to the instance. Orchestrator roles (ADR-0024 rule 1) get
     a grant with no file, shell, or network capability.
 
+    *Built so far (rules 12 to 14, first step):* the grant is resolved and recorded; nothing
+    enforces it at launch yet. `impulse-ops::role_grant` holds `RoleGrant` (role, tool
+    capabilities from the daemon's existing `ToolCapabilityId` set, credential reference names,
+    context scopes `project_memory` and `project_blackboard`, verification profile, and whether
+    the project's policy or the default supplied it), the `role_grants` policy section of
+    `.impulse/config.json`, and `resolve_role_grant`. A role the policy does not name gets the
+    daemon's deny-by-default remote set (`file_system_read`, `system_info`), no credentials, and
+    both project stores; a field the policy names replaces that default. The orchestrator role ids
+    `super_orchestrator` and `workspace_orchestrator` are fixed here, and their grant can never
+    hold `file_system_read`, `file_system_write`, `network`, or `python_exec`: a policy that asks
+    for one is refused, and so is a stored grant holding one. Shell execution is not in
+    `ToolCapabilityId` and so cannot be granted at all. The daemon resolves the grant once, when
+    it registers a task that has a role assignment, under the ledger lock, and records it on the
+    task; a replay returns the grant recorded the first time, and no request changes it, so it is
+    fixed for the run (rule 13). A policy that does not parse refuses the registration instead of
+    falling back to defaults. `RoleGrant::is_within` is the check a delegated grant must pass.
+    The ledger checks each stored grant on load (canonical order, rule 14, the task's own role and
+    verification profile) and writes schema version 4 once it holds one. Still to build: handing
+    the named credentials to the runtime through the broker (rule 14), enforcing the tool
+    capabilities and context scopes on the runtime's calls, and delegation. Protocol v15.
+
 ### Protocol (open direction 6)
 
 15. **Reservations are decided as built.** The producer reservation journal and its startup

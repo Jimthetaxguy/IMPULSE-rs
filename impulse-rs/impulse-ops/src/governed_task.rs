@@ -1447,6 +1447,12 @@ pub struct GovernedTaskRun {
     /// 7 and 8). Empty, and omitted, on every record written before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_evidence: Vec<GovernedCapabilityEvidence>,
+    /// What the assigned role may use on this task, resolved once by the
+    /// daemon at registration and fixed for the run (ADR-0025 rules 12 and
+    /// 13). `None` for a task with no role assignment, and on every record
+    /// written before grants existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_grant: Option<crate::role_grant::RoleGrant>,
     #[serde(default)]
     pub execution_state: GovernedExecutionState,
     /// Why `execution_state` became `RuntimeExited`. `Natural` on every
@@ -1971,6 +1977,7 @@ mod tests {
             staged_worktree: staged,
             promotions: Vec::new(),
             capability_evidence: Vec::new(),
+            role_grant: None,
             execution_state: GovernedExecutionState::Registered,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,

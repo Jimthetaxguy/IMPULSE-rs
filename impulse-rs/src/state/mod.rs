@@ -15,6 +15,7 @@ pub mod memory_record;
 pub mod persistence;
 mod producer_reservation;
 pub mod project_identity;
+mod role_grant;
 pub mod session;
 mod stored_state_error;
 

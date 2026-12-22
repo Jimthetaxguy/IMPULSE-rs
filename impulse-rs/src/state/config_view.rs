@@ -11,6 +11,9 @@
 //!   a typo or an extra nested field would pass through. Each is parsed into
 //!   its own type and served as that type writes it; a section that doesn't
 //!   parse is left out.
+//! - `role_grants` is raw JSON too. It is shown only when it parses as a
+//!   policy, which refuses unknown fields and credential references that
+//!   aren't plain names.
 //! - `conflict_webhook_url` usually carries its secret in the URL itself
 //!   (a Slack or Discord webhook), so only whether it is set is shown.
 //! - `external_mcp_servers` are command lines, which can carry a token as an
@@ -64,6 +67,13 @@ pub fn shareable_config(raw: &str) -> Option<Map<String, Value>> {
             {
                 Some(section) => section,
                 None => continue,
+            },
+            // Parsing refuses any field it doesn't know and any credential
+            // reference that isn't a plain name, so what passes holds no
+            // stray value.
+            "role_grants" => match impulse_ops::role_grant::RoleGrantPolicy::from_section(&value) {
+                Ok(_) => value,
+                Err(_) => continue,
             },
             "conflict_webhook_url" => match typed {
                 Value::Null => Value::Null,
@@ -203,6 +213,18 @@ mod tests {
     fn a_valid_blackboard_section_is_served() {
         let view = shown(json!({ "blackboard": { "spill_threshold_bytes": 8192 } }));
         assert_eq!(view["blackboard"]["spill_threshold_bytes"], 8192);
+    }
+
+    #[test]
+    fn role_grants_are_served_only_when_they_parse_as_a_policy() {
+        let policy = json!({ "roles": { "builder": { "credential_refs": ["github-token"] } } });
+        let view = shown(json!({ "role_grants": policy.clone() }));
+        assert_eq!(view["role_grants"], policy);
+        let view = shown(json!({
+            "log_level": "info",
+            "role_grants": { "roles": { "builder": { "token": "nested-secret" } } },
+        }));
+        assert_eq!(view, json!({ "log_level": "info" }));
     }
 
     #[test]
