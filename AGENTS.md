@@ -254,7 +254,7 @@ Every Cargo build, test, check, and clippy invocation sets its own `CARGO_TARGET
 
 ### Verification gate
 
-Run from `impulse-rs/` before a commit. Replace `<name>` with the lane or agent name.
+Run from `impulse-rs/` before a commit. Replace `<name>` with the lane or agent name. `scripts/verify.sh` (from the repo root) runs this gate plus CI's no-default-features test and build with an isolated `CARGO_TARGET_DIR`; see "Local merge gate" at the end of this file.
 
 ```bash
 cd impulse-rs
@@ -395,3 +395,24 @@ git grep -n "\.unwrap()" -- "*.rs" | grep -v "#\[test\]\|mod tests\|fn main\|imp
 Precedence is `BaseProvider::with_base_url`, then the env var, then the canonical origin. The env var is not read when a base URL is configured. Providers do not follow redirects: a 3xx response is an error that names the redirect origin. Anthropic sends its key in `x-api-key` and accepts URL credentials as Basic auth. OpenAI and MiniMax refuse URL credentials because their key is the `Authorization` header. Logs show the origin only.
 
 Any `http(s)` origin is accepted (no host allowlist). Cleartext `http://` to a non-loopback host is a warning. Loopback is `localhost` and loopback IP addresses (`127.example.com` is not loopback). These variables change transport, not the step model (ADR-0015). Typed endpoints are the ADR-0022 proposal (`review`).
+
+## Local merge gate (in addition to hosted CI)
+
+This repo is public. Its hosted GitHub Actions CI stays on, and the local check below runs in addition to it, not instead of it.
+
+Before you open a PR, and again before you merge one:
+
+1. Work out what the change touches: code paths, the UI, data or schema, config, or deploy.
+2. Run `scripts/verify.sh`, or the repo's own verify command (`just verify`, `make verify`, `npm run verify`). It must exit 0.
+3. Then test what verify does not cover:
+   - Web: start the app locally and load each page or route you changed.
+   - iOS/macOS: build the scheme on this Mac (`xcodebuild ... build test`) and launch it in the Simulator when the UI changed.
+   - Data, schema, or migrations: run them against a local copy, never prod.
+4. Put a "Local gate" block in the PR body: the commands you ran, the commit SHA, pass or fail, and anything you could not test, with the reason.
+5. Merge only when the gate passed on the PR's head commit. If you push again, run it again.
+
+Rules:
+- Never add or re-enable a GitHub Actions workflow without Jim's OK. The exception is resume-site, which is public.
+- Never merge red. If verify fails on code you didn't touch, say so in the PR and stop.
+- After a Railway deploy, smoke-test the live URL: it loads, sign-in works, and real data shows. If it fails, roll back to the last good deploy and open a fix PR.
+- Codex and Cursor review comments still count. Fix the real issues before merging.
