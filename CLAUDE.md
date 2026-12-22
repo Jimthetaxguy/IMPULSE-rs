@@ -18,3 +18,5 @@ The identity lines in the blockquote stay because `docs/validate_docs.py` requir
 - Guardrail rules are the Guardrails section of [`AGENTS.md`](AGENTS.md) and the code in `impulse-rs/src/guardrail/`. This file has no separate guardrail section.
 - Property-based testing (cited from the `proptest` comment in `impulse-rs/Cargo.toml`) is the "Property-based testing" paragraph in [`AGENTS.md`](AGENTS.md).
 - `impulse-rs/src/tooling/env_scrub.rs` still names "CLAUDE.md Principle #5" for deny-by-default child environments. That rule is principle 5, Capability-based tools, in [`AGENTS.md`](AGENTS.md).
+
+Merging: follow the "Local merge gate" section in AGENTS.md (`scripts/verify.sh`).
