@@ -15,9 +15,11 @@ pub mod persistence;
 mod producer_reservation;
 pub mod project_identity;
 pub mod session;
+mod stored_state_error;
 
 pub use memory_candidate::MemoryCandidateDecisionError;
 pub use memory_record::{MemoryIndexMarker, MemoryLogError, MemoryLogHead};
+pub use stored_state_error::StoredStateError;
 
 pub use config::*;
 pub use governed_task::*;

@@ -177,7 +177,7 @@ fn ok_from_response<T: DeserializeOwned>(response: DaemonResponse) -> T {
 
 fn error_message(response: &DaemonResponse) -> &str {
     match response {
-        DaemonResponse::Error { message } => message,
+        DaemonResponse::Error { message, .. } => message,
         other => panic!("expected an error response, received {other:?}"),
     }
 }
@@ -341,6 +341,16 @@ async fn a_builder_socket_can_neither_promote_nor_discard() {
         "got: {discard_message}"
     );
     assert!(discard_message.contains("DiscardGovernedStagedWorktree"));
+    // ADR-0025 rule 16: both refusals carry the typed code on the wire.
+    for response in &refused {
+        let DaemonResponse::Error { refusal, .. } = response else {
+            panic!("expected an error response, received {response:?}");
+        };
+        assert_eq!(
+            refusal.map(|refusal| refusal.code),
+            Some(impulse_ops::refusal::RefusalCode::Unauthorized)
+        );
+    }
 
     // Nothing moved and nothing was deleted.
     let after = client
@@ -369,6 +379,12 @@ async fn an_unknown_task_id_is_refused_before_any_side_effect() {
         .await
         .expect_err("promoting an unknown task must fail");
     assert!(error.to_string().contains("was not found"), "got: {error}");
+    // The client surfaces the daemon's typed refusal, with the same text.
+    let refusal = error
+        .downcast_ref::<impulse_ops::refusal::RefusalError>()
+        .expect("the client returns the daemon's typed refusal");
+    assert_eq!(refusal.code(), impulse_ops::refusal::RefusalCode::NotFound);
+    assert_eq!(refusal.to_string(), error.to_string());
     assert!(!repo.path().join(".impulse/worktrees").exists());
 }
 

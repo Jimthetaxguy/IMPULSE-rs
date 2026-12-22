@@ -53,7 +53,9 @@ use super::actor_provenance::{ActorProvenanceError, ConnectionClass};
 use super::handlers::{
     persist_governed_mutation, require_current_governed_task, require_producer_request_state,
 };
-use super::protocol::{respond_err, respond_ok, DaemonRequest, DaemonResponse};
+use super::protocol::{
+    respond_err, respond_error, respond_error_chain, respond_ok, DaemonRequest, DaemonResponse,
+};
 use crate::state::{ProducerKind, ProducerSideEffectError, SharedState};
 
 /// The actor every daemon-owned staged-worktree and promotion side effect is
@@ -335,10 +337,18 @@ where
             // That includes a ledger that refuses the receipt (a revision
             // conflict, an invalid transition): the refusal is definite, but
             // it is a refusal of the receipt, and the effect it would have
-            // recorded already ran, so `FailedKnown` would be false.
+            // recorded already ran, so `FailedKnown` would be false. For the
+            // same reason the response carries no typed refusal (ADR-0025
+            // rule 16): a `RevisionConflict` here must not invite a client to
+            // re-read and retry, which would rerun the side effect. See
+            // `ReceiptRefusedAfterEffect`.
             let updated = persist_governed_mutation(state, mutation_request)
                 .await
-                .map_err(ProducerSideEffectError::ReceiptLost)?;
+                .map_err(|error| {
+                    ProducerSideEffectError::ReceiptLost(
+                        super::refusal::ReceiptRefusedAfterEffect::wrap(error),
+                    )
+                })?;
             Ok((updated, receipt))
         },
     )
@@ -535,7 +545,7 @@ pub(crate) async fn handle_governed_staged_request(
         DaemonRequest::DiscardGovernedStagedWorktree { request } => {
             match discard_governed_staged_worktree(state, request, connection_class).await {
                 Ok(ack) => respond_ok(&ack),
-                Err(error) => respond_err(error),
+                Err(error) => respond_error(&error),
             }
         }
         _ => respond_err("Internal routing error: not a governed staged request"),
@@ -579,7 +589,7 @@ pub(crate) fn respond_producer_error(
         Some(reason) => respond_ok(&GovernedStagedConfigRefusalAck::new(task.clone(), reason)),
         // `{:#}` so a genuine failure keeps its context chain; `Display` alone
         // would drop the layer carrying the operator's recovery text.
-        None => respond_err(format!("{error:#}")),
+        None => respond_error_chain(&error),
     }
 }
 
@@ -605,7 +615,7 @@ pub(crate) async fn handle_governed_promotion(
     connection_class: ConnectionClass,
 ) -> DaemonResponse {
     if let Err(error) = require_operator_class(connection_class, "PromoteGovernedOutcome") {
-        return respond_err(error);
+        return respond_error(&error.into());
     }
     // The task is re-read for the refusal path only: a refusal records nothing,
     // so the response echoes the record exactly as it stood. A lookup failure
@@ -616,7 +626,7 @@ pub(crate) async fn handle_governed_promotion(
         Ok(ack) => respond_ok(&ack),
         Err(error) => match unchanged {
             Some(task) => respond_producer_error(&task, error),
-            None => respond_err(format!("{error:#}")),
+            None => respond_error_chain(&error),
         },
     }
 }
@@ -638,7 +648,7 @@ pub(crate) async fn handle_governed_verification(
         Ok(ack) => respond_ok(&ack),
         Err(error) => match unchanged {
             Some(task) => respond_producer_error(&task, error),
-            None => respond_err(format!("{error:#}")),
+            None => respond_error_chain(&error),
         },
     }
 }
@@ -731,7 +741,7 @@ pub(crate) async fn handle_governed_supervisor_review(
     let _producer_guard = state.acquire_governed_producer_lock(&request.task_id).await;
     let task = match require_current_governed_task(state, &request.project_id, &request.task_id) {
         Ok(task) => task,
-        Err(error) => return respond_err(error),
+        Err(error) => return respond_error(&error),
     };
     if task.verification_profile.is_none() {
         return respond_err("governed Supervisor producer requires a closed-loop task profile");
@@ -743,14 +753,14 @@ pub(crate) async fn handle_governed_supervisor_review(
         request.expected_revision,
     ) {
         Ok(replay) => replay,
-        Err(error) => return respond_err(error),
+        Err(error) => return respond_error(&error),
     };
 
     if replay {
         let verdict =
             match super::handlers::replay_supervisor_input(&task, request.expected_revision) {
                 Ok(verdict) => verdict,
-                Err(error) => return respond_err(error),
+                Err(error) => return respond_error(&error),
             };
         let mutation_request = GovernedTaskMutationRequest {
             request_id: request.request_id,
@@ -762,17 +772,17 @@ pub(crate) async fn handle_governed_supervisor_review(
         };
         return match persist_governed_mutation(state, mutation_request).await {
             Ok(updated) => respond_ok(&GovernedProducerAck::new(updated, true, None)),
-            Err(error) => respond_err(error),
+            Err(error) => respond_error(&error),
         };
     }
 
     if let Err(error) = super::handlers::preflight_supervisor_review(&task) {
-        return respond_err(error);
+        return respond_error(&error);
     }
     let (system_prompt, user_prompt) =
         match crate::governed_producers::supervisor_review_prompt(&task) {
             Ok(prompt) => prompt,
-            Err(error) => return respond_err(error),
+            Err(error) => return respond_error(&error),
         };
     let mut agent_guard = match super::handlers::try_lock_agent_for_turn(cached_agent, state) {
         Ok(guard) => guard,
@@ -832,7 +842,7 @@ pub(crate) async fn handle_governed_supervisor_review(
     .await;
     match result {
         Ok(updated) => respond_ok(&GovernedProducerAck::new(updated, false, pending)),
-        Err(error) => respond_err(error),
+        Err(error) => respond_error(&error),
     }
 }
 
@@ -2120,7 +2130,7 @@ mod tests {
         )
         .await;
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(
                     message.contains("governed promotion refused"),
                     "got: {message}"
@@ -2592,7 +2602,7 @@ mod tests {
             handle_governed_staged_request(DaemonRequest::Ping, &state, ConnectionClass::Operator)
                 .await;
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(message.contains("Internal routing error"));
             }
             other => panic!("expected a routing refusal, received {other:?}"),
@@ -3065,7 +3075,7 @@ mod tests {
         )
         .await;
         let message = match response {
-            DaemonResponse::Error { message } => message,
+            DaemonResponse::Error { message, .. } => message,
             other => panic!("expected a refusal, received {other:?}"),
         };
         assert!(

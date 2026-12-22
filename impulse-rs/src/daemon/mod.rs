@@ -16,6 +16,7 @@ pub mod governed_wiring;
 pub mod handlers;
 pub mod memory_wiring;
 pub mod protocol;
+pub(crate) mod refusal;
 
 // Re-export protocol types so existing `crate::daemon::DaemonRequest` paths keep working.
 pub use protocol::*;
@@ -600,6 +601,9 @@ async fn handle_connection(
                 // the unbounded-read bug.
                 let err_response = DaemonResponse::Error {
                     message: format!("Request too large (max {} bytes)", MAX_REQUEST_SIZE),
+                    refusal: Some(impulse_ops::refusal::Refusal::new(
+                        impulse_ops::refusal::RefusalCode::InvalidRequest,
+                    )),
                 };
                 let response_json = serde_json::to_string(&err_response)?;
                 writer.write_all(response_json.as_bytes()).await?;
@@ -615,6 +619,9 @@ async fn handle_connection(
             Err(e) => {
                 let response = DaemonResponse::Error {
                     message: format!("Failed to parse request: {}", e),
+                    refusal: Some(impulse_ops::refusal::Refusal::new(
+                        impulse_ops::refusal::RefusalCode::InvalidRequest,
+                    )),
                 };
                 writer
                     .write_all(serde_json::to_string(&response)?.as_bytes())
@@ -647,6 +654,7 @@ async fn handle_connection(
                     tracing::warn!(reason = %error, "operator capability presentation rejected");
                     DaemonResponse::Error {
                         message: error.to_string(),
+                        refusal: refusal::refusal_of_cause(&error),
                     }
                 }
             };

@@ -194,7 +194,7 @@ fn ok_from_response<T: DeserializeOwned>(response: DaemonResponse) -> T {
 
 fn error_message(response: &DaemonResponse) -> &str {
     match response {
-        DaemonResponse::Error { message } => message,
+        DaemonResponse::Error { message, .. } => message,
         other => panic!("expected an error response, received {other:?}"),
     }
 }
@@ -649,4 +649,69 @@ async fn a_profiled_tasks_lifecycle_marks_require_operator_class() {
     )
     .await;
     assert_eq!(running.revision, registered.revision + 1);
+}
+
+/// One raw line in, one response out, on a fresh connection.
+async fn raw_line_exchange(socket: &Path, line: &[u8]) -> DaemonResponse {
+    let mut stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("raw client must connect");
+    let (reader, mut writer) = stream.split();
+    let mut reader = BufReader::new(reader);
+    writer.write_all(line).await.unwrap();
+    writer.flush().await.unwrap();
+    let mut response_line = String::new();
+    reader.read_line(&mut response_line).await.unwrap();
+    serde_json::from_str(&response_line).unwrap()
+}
+
+/// ADR-0025 rule 16 on the real socket: the refusals the connection loop
+/// answers itself, before the dispatcher, carry their typed codes too, and
+/// their messages are unchanged.
+#[tokio::test]
+async fn connection_level_refusals_carry_typed_codes() {
+    use impulse_ops::refusal::{Refusal, RefusalCode};
+
+    let (repo, _project_id, _) = init_project(false);
+    let (_daemon, socket) = start_daemon(repo.path());
+
+    let refused = |response: DaemonResponse| match response {
+        DaemonResponse::Error { message, refusal } => (message, refusal),
+        other => panic!("expected an error response, received {other:?}"),
+    };
+
+    let responses = raw_exchange(
+        &socket,
+        vec![DaemonRequest::PresentOperatorCapability(
+            OperatorCapabilityPresentation {
+                token: "f".repeat(64),
+            },
+        )],
+    )
+    .await;
+    let (message, refusal) = refused(responses.into_iter().next().unwrap());
+    assert_eq!(
+        message,
+        "operator capability rejected: the presented token does not match this daemon run"
+    );
+    assert_eq!(refusal, Some(Refusal::new(RefusalCode::Unauthorized)));
+
+    let (message, refusal) = refused(raw_line_exchange(&socket, b"{not json\n").await);
+    assert!(
+        message.starts_with("Failed to parse request: "),
+        "{message}"
+    );
+    assert_eq!(refusal, Some(Refusal::new(RefusalCode::InvalidRequest)));
+
+    // One byte over the cap with no newline: rejected without being buffered.
+    let oversized = vec![b'a'; impulse_rs::daemon::MAX_REQUEST_SIZE + 1];
+    let (message, refusal) = refused(raw_line_exchange(&socket, &oversized).await);
+    assert_eq!(
+        message,
+        format!(
+            "Request too large (max {} bytes)",
+            impulse_rs::daemon::MAX_REQUEST_SIZE
+        )
+    );
+    assert_eq!(refusal, Some(Refusal::new(RefusalCode::InvalidRequest)));
 }

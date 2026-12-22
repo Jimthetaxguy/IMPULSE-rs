@@ -191,6 +191,23 @@ What remains is weaker than it should be in five places:
     `ProjectMismatch`, `NotFound`, and `InvalidRequest`; `Busy` keeps its existing typed response.
     This is an additive protocol version: a client on an older version still receives `Error` with
     the same message.
+
+    *Built (protocol v13):* the refusal is an optional `refusal: {code, current_revision?}` field on
+    the existing `Error` variant, not a new `Refused` variant. Clients never tell the daemon their
+    protocol version, so the daemon cannot choose a variant per client; an older client ignores the
+    extra field and reads `Error` with the same message, while a new variant would fail to parse
+    there. An error the daemon does not recognize carries no `refusal`, and its JSON is unchanged.
+    `RevisionConflict` covers governed mutations, producer requests, and memory-candidate
+    decisions, with `current_revision`; `NotFound` covers a missing task or memory candidate;
+    `ProjectMismatch` covers governed, memory-review, and blackboard requests; `Unauthorized`
+    covers operator-class requests and a rejected capability; `InvalidRequest` covers field
+    validation, request contracts, unparseable or oversized lines, and page limits and cursors.
+    `DaemonClient` returns a refusal as `impulse_ops::refusal::RefusalError` with its usual text.
+    Fenced writes, idempotency conflicts, workspace mismatches, and invalid transitions stay plain
+    `Error`s, as do failures loading stored state, unavailable peer credentials, and a producer
+    receipt refused after its side effect ran (`RevisionConflict` is only the pre-check's). Clients
+    read a malformed `refusal` leniently instead of failing the `Error`. The desktop does not act
+    on the codes yet: it still shows the message, as before.
 17. **Listings page with a cursor.** `ListGovernedTasks`, receipt and event listings, and other
     unbounded listings take a limit (default 50, at most 200, matching the blackboard reads) and
     return an opaque cursor ordered by creation time and id.

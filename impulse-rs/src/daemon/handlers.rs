@@ -14,7 +14,8 @@ use super::actor_provenance::{
     ConnectionClass,
 };
 use super::protocol::{
-    request_type_name, respond_err, respond_ok, DaemonRequest, DaemonResponse, PROTOCOL_VERSION,
+    request_type_name, respond_err, respond_error_chain, respond_ok, respond_refused,
+    DaemonRequest, DaemonResponse, PROTOCOL_VERSION,
 };
 use crate::injection::{run_injection, InjectionMode, InjectionSurface};
 use crate::llm_backends::{AnthropicProvider, ChatRequest, LlmProvider, Message, Role};
@@ -847,7 +848,10 @@ pub(crate) async fn process_request(
     } = context;
 
     if let Err(error) = validate_request_fields(&request) {
-        return respond_err(error);
+        return respond_refused(
+            impulse_ops::refusal::Refusal::new(impulse_ops::refusal::RefusalCode::InvalidRequest),
+            error,
+        );
     }
 
     match request {
@@ -947,12 +951,15 @@ pub(crate) async fn process_request(
         DaemonRequest::RunSupervisorAction { ref action }
             if !supervisor_action_allowed(action, connection_class) =>
         {
-            respond_err(format!(
-                "Supervisor action failed: {}",
-                ActorProvenanceError::OperatorClassRequired {
-                    request: "RunSupervisorAction",
-                }
-            ))
+            respond_refused(
+                impulse_ops::refusal::Refusal::new(impulse_ops::refusal::RefusalCode::Unauthorized),
+                format!(
+                    "Supervisor action failed: {}",
+                    ActorProvenanceError::OperatorClassRequired {
+                        request: "RunSupervisorAction",
+                    }
+                ),
+            )
         }
         DaemonRequest::GetSupervisorPermissions
         | DaemonRequest::SupervisorChat { .. }
@@ -1156,7 +1163,7 @@ pub(crate) async fn handle_governed_task_request(
                     let task = state
                         .get_governed_task(&request.project_id, &request.task_id)?
                         .ok_or_else(|| {
-                            anyhow::anyhow!("governed task `{}` was not found", request.task_id)
+                            crate::state::GovernedTaskStateError::NotFound(request.task_id.clone())
                         })?;
                     if task.verification_profile.is_some() {
                         anyhow::bail!(
@@ -1184,7 +1191,7 @@ pub(crate) async fn handle_governed_task_request(
         // prune`" text, for one). Rendering with `Display` collapses the chain
         // to the outermost message and drops exactly the part the operator
         // needs.
-        Ok(Err(error)) => respond_err(format!("{error:#}")),
+        Ok(Err(error)) => respond_error_chain(&error),
         Err(error) => respond_err(format!("Governed task worker failed: {error}")),
     }
 }
@@ -1196,7 +1203,7 @@ pub(super) fn require_current_governed_task(
 ) -> Result<impulse_ops::governed_task::GovernedTaskRun> {
     state
         .get_governed_task(project_id, task_id)?
-        .ok_or_else(|| anyhow::anyhow!("governed task `{task_id}` was not found"))
+        .ok_or_else(|| crate::state::GovernedTaskStateError::NotFound(task_id.clone()).into())
 }
 
 pub(super) async fn persist_governed_mutation(
@@ -1225,10 +1232,11 @@ pub(super) fn require_producer_request_state(
         return Ok(true);
     }
     if task.revision != expected_revision {
-        anyhow::bail!(
-            "governed task revision conflict: expected {expected_revision}, current {}",
-            task.revision
-        );
+        return Err(crate::state::GovernedTaskStateError::RevisionConflict {
+            expected: expected_revision,
+            current: task.revision,
+        }
+        .into());
     }
     Ok(false)
 }
@@ -1440,7 +1448,7 @@ pub(crate) async fn handle_governed_producer_request(
         // and verification endpoints cannot disagree about it.
         Err(error) => match claim_task_for_refusal {
             Some(task) => super::governed_wiring::respond_producer_error(&task, error),
-            None => respond_err(format!("{error:#}")),
+            None => respond_error_chain(&error),
         },
     }
 }
@@ -2987,7 +2995,7 @@ mod governed_producer_handler_tests {
 
     fn error_from_response(response: DaemonResponse) -> String {
         match response {
-            DaemonResponse::Error { message } => message,
+            DaemonResponse::Error { message, .. } => message,
             other => panic!("expected daemon error, received {other:?}"),
         }
     }
@@ -3781,7 +3789,7 @@ mod supervisor_permission_gate_tests {
         let response = run(Arc::clone(&state), escalate, ConnectionClass::NonOperator).await;
 
         match response {
-            DaemonResponse::Error { message } => {
+            DaemonResponse::Error { message, .. } => {
                 assert!(message.contains("operator-class connection"), "{message}")
             }
             other => panic!("expected a refusal, got {other:?}"),

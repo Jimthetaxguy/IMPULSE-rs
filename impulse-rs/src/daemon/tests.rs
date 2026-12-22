@@ -191,12 +191,13 @@ mod tests {
         // Test Error response
         let error = DaemonResponse::Error {
             message: "Something went wrong".to_string(),
+            refusal: None,
         };
         let json = serde_json::to_string(&error).unwrap();
         let parsed: DaemonResponse = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             parsed,
-            DaemonResponse::Error { message } if message == "Something went wrong"
+            DaemonResponse::Error { message, .. } if message == "Something went wrong"
         ));
     }
 
@@ -386,7 +387,7 @@ mod tests {
         let parsed: DaemonResponse = serde_json::from_str(error_json).unwrap();
         assert!(matches!(
             parsed,
-            DaemonResponse::Error { message } if message == "Session not found"
+            DaemonResponse::Error { message, .. } if message == "Session not found"
         ));
 
         // Test parsing unknown response type
@@ -1258,7 +1259,7 @@ mod tests {
                 "another-project",
             ),
         ] {
-            let DaemonResponse::Error { message } =
+            let DaemonResponse::Error { message, .. } =
                 handle_governed_task_request(request, &state, ConnectionClass::NonOperator).await
             else {
                 panic!("expected a refusal containing {needle:?}");

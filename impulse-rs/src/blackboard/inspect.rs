@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use impulse_ops::blackboard_wiring::{
     BlackboardEntryPage, BlackboardEntrySummary, BlackboardEntryWindow, BlackboardReadResponse,
     ListBlackboardEntriesRequest, ReadBlackboardEntryRequest,
@@ -33,18 +33,35 @@ fn summary(entry: EntrySummary) -> BlackboardEntrySummary {
 /// differently from a key comparison.
 fn validate_prefix(prefix: &str) -> Result<()> {
     if prefix.is_empty() {
-        bail!("prefix must not be empty; omit it to list every entry");
+        return Err(invalid_request(
+            "prefix must not be empty; omit it to list every entry",
+        ));
     }
     if prefix.len() > MAX_KEY_BYTES {
-        bail!("prefix is longer than {MAX_KEY_BYTES} bytes");
+        return Err(invalid_request(format!(
+            "prefix is longer than {MAX_KEY_BYTES} bytes"
+        )));
     }
     if !prefix
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
     {
-        bail!("prefix may contain only letters, digits, '.', '_', ':' and '-'");
+        return Err(invalid_request(
+            "prefix may contain only letters, digits, '.', '_', ':' and '-'",
+        ));
     }
     Ok(())
+}
+
+/// A refused request field (page limit, prefix, key, JSON pointer), typed so
+/// the daemon answers it as an `InvalidRequest` refusal (ADR-0025 rule 16).
+/// The message is unchanged.
+fn invalid_request(error: impl std::fmt::Display) -> anyhow::Error {
+    impulse_ops::refusal::RefusalError::with_code(
+        impulse_ops::refusal::RefusalCode::InvalidRequest,
+        error.to_string(),
+    )
+    .into()
 }
 
 /// One page of live entries in key order.
@@ -54,12 +71,14 @@ pub fn list(
     request: &ListBlackboardEntriesRequest,
     now: i64,
 ) -> Result<BlackboardEntryPage> {
-    let limit = request.effective_limit().map_err(anyhow::Error::msg)? as usize;
+    let limit = request.effective_limit().map_err(invalid_request)? as usize;
     if let Some(prefix) = request.prefix.as_deref() {
         validate_prefix(prefix)?;
     }
     if let Some(after) = request.after.as_deref() {
-        validate_key(after).context("after must be a blackboard key")?;
+        validate_key(after)
+            .map_err(invalid_request)
+            .context("after must be a blackboard key")?;
     }
     let Some(board) = Blackboard::open_read_only(impulse_dir)? else {
         return Ok(BlackboardEntryPage {
@@ -98,11 +117,9 @@ pub fn read(
     request: &ReadBlackboardEntryRequest,
     now: i64,
 ) -> Result<BlackboardReadResponse> {
-    validate_key(&request.task_id)?;
-    let limit = request.effective_limit().map_err(anyhow::Error::msg)? as usize;
-    request
-        .validate_json_pointer()
-        .map_err(anyhow::Error::msg)?;
+    validate_key(&request.task_id).map_err(invalid_request)?;
+    let limit = request.effective_limit().map_err(invalid_request)? as usize;
+    request.validate_json_pointer().map_err(invalid_request)?;
     let not_found = || BlackboardReadResponse {
         project_id: project_id.to_string(),
         task_id: request.task_id.clone(),
@@ -402,6 +419,58 @@ mod tests {
             assert!(
                 list(dir.path(), "demo", &request, NOW).is_err(),
                 "{request:?} must be refused"
+            );
+        }
+    }
+
+    /// Every refused filter is an `InvalidRequest` refusal on the wire
+    /// (ADR-0025 rule 16), with the message it always had.
+    #[test]
+    fn test_refused_fields_are_invalid_requests_with_unchanged_messages() {
+        use impulse_ops::refusal::{Refusal, RefusalCode};
+        let dir = tempfile::tempdir().unwrap();
+        let mut errors = vec![
+            (
+                list(dir.path(), "demo", &list_request(Some(""), None, None), NOW).unwrap_err(),
+                "prefix must not be empty; omit it to list every entry".to_string(),
+            ),
+            (
+                list(dir.path(), "demo", &list_request(Some("a%"), None, None), NOW).unwrap_err(),
+                "prefix may contain only letters, digits, '.', '_', ':' and '-'".to_string(),
+            ),
+            (
+                list(
+                    dir.path(),
+                    "demo",
+                    &list_request(Some(&"a".repeat(MAX_KEY_BYTES + 1)), None, None),
+                    NOW,
+                )
+                .unwrap_err(),
+                format!("prefix is longer than {MAX_KEY_BYTES} bytes"),
+            ),
+            (
+                list(dir.path(), "demo", &list_request(None, Some("-bad"), None), NOW)
+                    .unwrap_err(),
+                "after must be a blackboard key: invalid blackboard task_id \"-bad\": must start with a letter or digit".to_string(),
+            ),
+            (
+                read(dir.path(), "demo", &read_request("../etc"), NOW).unwrap_err(),
+                "invalid blackboard task_id \"../etc\": must start with a letter or digit"
+                    .to_string(),
+            ),
+        ];
+        let mut pointer = read_request("k");
+        pointer.json_pointer = Some("a".into());
+        errors.push((
+            read(dir.path(), "demo", &pointer, NOW).unwrap_err(),
+            "json_pointer must be empty or start with '/' (RFC 6901)".to_string(),
+        ));
+        for (error, message) in errors {
+            assert_eq!(format!("{error:#}"), message);
+            assert_eq!(
+                crate::daemon::refusal::refusal_of(&error),
+                Some(Refusal::new(RefusalCode::InvalidRequest)),
+                "{message}"
             );
         }
     }
