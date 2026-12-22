@@ -38,6 +38,7 @@ The core boundary is framework-neutral. `TerminalBackend`, `WriteQueue`, `Contex
 |--------|------:|------:|---------|
 | `backend.rs` | ~540 | 10 | PTY spawn via `portable-pty`, vt100 parser, background reader thread, `WriteQueue` for serialized writes with user-input priority and injection debounce |
 | `context.rs` | ~950 | 28 | `ContextBridge` wrapping extraction, compaction detection, token estimation, and injection. Defines `AgentKind`, `ContextTier`, `InsightType`, `ExtractedInsight` |
+| `runtime_adapter.rs` | ~600 | 10 (integration) | `PtyRuntimeAdapter`: the ADR-0025 `RuntimeAdapter` contract over `TerminalBackend`, with an ordered `Started`/output/`Exited` stream (output dropped and counted only while unobserved) and SIGTERM-then-SIGKILL termination of the child's process group |
 | `paste.rs` | ~20 | 1 | Framework-neutral bracketed paste helper used by context injection and egui paste handling |
 | `panel.rs` | ~880 | 14 | egui-only `TerminalPanel` assembled widget combining all modules. Handles keyboard/paste input, dynamic PTY resize, scroll-guard, context overlay (Ctrl+Shift+C), `EnvGuard` RAII |
 | `renderer.rs` | ~340 | 4 | egui-only run-based rendering: groups consecutive cells with identical attributes into runs, reducing draw calls from ~4,800/frame to ~100-300/frame |

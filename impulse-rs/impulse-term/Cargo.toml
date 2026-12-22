@@ -11,6 +11,9 @@ default = ["egui"]
 egui = ["dep:eframe"]
 
 [dependencies]
+# The RuntimeAdapter contract (ADR-0025 rules 4 and 5) this crate implements
+# for PTY runtimes.
+impulse-ops = { path = "../impulse-ops" }
 portable-pty = "0.9"
 vt100 = "0.15"
 eframe = { version = "0.31", optional = true }
@@ -18,6 +21,11 @@ parking_lot = "0.12"
 log = "0.4"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+
+# Graceful-then-forced termination signals the PTY child's process group.
+# Already in the lockfile through portable-pty.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_json = "1"

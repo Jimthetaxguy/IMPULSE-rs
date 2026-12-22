@@ -510,6 +510,70 @@ impl TerminalBackend {
         self.child.lock().process_id()
     }
 
+    /// The child's exit status once it has exited and been reaped, polling
+    /// without blocking. Repeated calls after the exit return the same status.
+    pub fn try_exit_status(&self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        let status = self.child.lock().try_wait()?;
+        if status.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+        }
+        Ok(status)
+    }
+
+    /// Send `signal` to the child's process group, unless the child has
+    /// already exited. Returns `Ok(false)` when it had exited (nothing was
+    /// sent) and `Ok(true)` when the signal was, or may have been, delivered
+    /// (an `EPERM` from the group signal counts as possibly delivered, and
+    /// any other failure falls back to signalling the child alone); a caller
+    /// confirms the effect by waiting for the exit.
+    ///
+    /// Only the child's process group is signalled. A process the child
+    /// started in another group or session (one that called `setsid` or
+    /// `setpgid`, as daemons do) is not.
+    ///
+    /// portable-pty starts the child with `setsid`, so its process group id is
+    /// its pid and the group holds the child and whatever it started in the
+    /// terminal. The check and the signal happen under the child lock, which
+    /// every reap also takes, so the pid cannot be reaped and reused between
+    /// them.
+    #[cfg(unix)]
+    pub fn signal_process_group(&self, signal: i32) -> std::io::Result<bool> {
+        let mut child = self.child.lock();
+        if child.try_wait()?.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let pgid = child
+            .process_id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            // `kill(0, ..)` and `kill(-1, ..)` would reach this process's own
+            // group or every process the user owns.
+            .filter(|pgid| *pgid > 1)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "'{}' has no process id that can be signalled",
+                    self.command
+                ))
+            })?;
+        let delivered = deliver_group_signal(
+            // SAFETY: plain syscall; `-pgid` names only the child's own
+            // process group (see above), and `pgid > 1` was checked.
+            || errno_result(unsafe { libc::kill(-pgid, signal) }),
+            // SAFETY: plain syscall; `pgid` is the child's pid, which cannot
+            // be reaped and reused while the child lock is held.
+            || errno_result(unsafe { libc::kill(pgid, signal) }),
+        );
+        let Err(error) = delivered else {
+            return Ok(true);
+        };
+        // The child may have exited between the check and the signal.
+        if child.try_wait()?.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+            return Ok(false);
+        }
+        Err(error)
+    }
+
     /// The command that was spawned.
     pub fn command(&self) -> &str {
         &self.command
@@ -662,6 +726,44 @@ struct ReaderState {
     output_bytes: Arc<AtomicU64>,
     output_lines: Arc<AtomicU64>,
     read_errors: Arc<AtomicU64>,
+}
+
+/// `Ok` for a syscall that returned 0, else the `errno` it left.
+#[cfg(unix)]
+fn errno_result(returned: libc::c_int) -> std::io::Result<()> {
+    if returned == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Signal a process group, falling back to the group leader alone.
+///
+/// `EPERM` from the group signal counts as possibly delivered: macOS fails
+/// `kill(-pgid, ..)` with `EPERM` when any member of the group cannot be
+/// signalled, even though the members that can be may have been. The caller
+/// then waits for the exit and escalates as usual. Any other failure means
+/// the group signal reached nobody (for example `ESRCH` when the child has
+/// left its group), so the child itself is signalled.
+#[cfg(unix)]
+fn deliver_group_signal(
+    signal_group: impl FnOnce() -> std::io::Result<()>,
+    signal_child: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match signal_group() {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        Err(group_error) => signal_child().map_err(|child_error| {
+            std::io::Error::new(
+                child_error.kind(),
+                format!(
+                    "signalling the process group failed ({group_error}), \
+                     and so did signalling the child ({child_error})"
+                ),
+            )
+        }),
+    }
 }
 
 /// Background reader thread — reads PTY output and feeds it to the vt100 parser.
@@ -902,6 +1004,42 @@ mod tests {
             10,
             "no message should be interleaved"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_signal_eperm_counts_as_possibly_delivered_and_other_failures_signal_the_child() {
+        use std::cell::Cell;
+        let errno =
+            |code: i32| -> std::io::Result<()> { Err(std::io::Error::from_raw_os_error(code)) };
+
+        let child_signalled = Cell::new(false);
+        let signal_child = || {
+            child_signalled.set(true);
+            Ok(())
+        };
+        assert!(deliver_group_signal(|| Ok(()), signal_child).is_ok());
+        assert!(!child_signalled.get(), "a delivered group signal is enough");
+
+        assert!(deliver_group_signal(|| errno(libc::EPERM), signal_child).is_ok());
+        assert!(
+            !child_signalled.get(),
+            "EPERM may have reached the group; the child is not signalled twice"
+        );
+
+        for code in [libc::ESRCH, libc::EINVAL] {
+            child_signalled.set(false);
+            assert!(deliver_group_signal(|| errno(code), signal_child).is_ok());
+            assert!(
+                child_signalled.get(),
+                "errno {code} falls back to the child"
+            );
+        }
+
+        let both = deliver_group_signal(|| errno(libc::ESRCH), || errno(libc::ESRCH))
+            .expect_err("both signals failed");
+        assert_eq!(both.raw_os_error(), None);
+        assert!(both.to_string().contains("process group"), "{both}");
     }
 
     #[test]

@@ -21,6 +21,9 @@
 //!     ├─── ContextBridge reads screen_text() for extraction
 //!     └─── ContextBridge writes inject_context() via PTY writer
 //! ```
+//!
+//! [`PtyRuntimeAdapter`] wraps `TerminalBackend` in the `RuntimeAdapter`
+//! contract from `impulse-ops` (ADR-0025 rules 4 and 5).
 
 pub mod backend;
 pub mod context;
@@ -31,6 +34,7 @@ pub mod panel;
 pub mod paste;
 #[cfg(feature = "egui")]
 pub mod renderer;
+pub mod runtime_adapter;
 #[cfg(feature = "egui")]
 pub mod status_bar;
 #[cfg(feature = "egui")]
@@ -48,5 +52,6 @@ pub use panel::TerminalPanel;
 pub use paste::bracketed_paste;
 #[cfg(feature = "egui")]
 pub use renderer::TerminalRenderer;
+pub use runtime_adapter::PtyRuntimeAdapter;
 #[cfg(feature = "egui")]
 pub use theme::{AgentTheme, AgentThemeConfig, TerminalTheme};

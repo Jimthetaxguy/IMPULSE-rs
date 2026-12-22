@@ -1,6 +1,6 @@
 # Control-Plane Architecture Boundaries
 
-- **Updated:** 2026-12-20
+- **Updated:** 2026-12-22
 - **Status:** Active boundary map
 - **North star:** [`../VISION.md`](../VISION.md)
 - **Canonical product contract:** [`spec/RUST-CANONICAL-CONTRACT.md`](spec/RUST-CANONICAL-CONTRACT.md)
@@ -49,7 +49,9 @@ workbench authority.
 
 A narrow `AgentRoleId` assignment and compatibility schema now carries explicit role/task launch
 preflight. It remains distinct from legacy coordinator/worker topology and does not freeze
-generalized role composition, a common runtime-adapter contract, or dynamic capability negotiation.
+generalized role composition or dynamic capability negotiation. The common runtime-adapter contract
+of ADR-0025 rules 4 and 5 now exists (`impulse-ops/src/runtime_adapter.rs`) with a PTY
+implementation (`impulse-term/src/runtime_adapter.rs`); existing launches do not use it yet.
 
 ## Current boundary matrix
 
@@ -58,6 +60,7 @@ generalized role composition, a common runtime-adapter contract, or dynamic capa
 | Shared control-plane wire/read models | `impulse-rs/impulse-ops/src/{lib,governed_task,memory_candidate}.rs` | Versioned daemon requests/responses, workbench snapshots, governed task/evidence/decision types, accepted-run candidate types, telemetry, supervisor policy/actions, artifacts | Live |
 | Daemon coordination | `impulse-rs/src/daemon/{mod,protocol,handlers}.rs`, `src/state/{governed_task,memory_candidate}.rs`, `src/governed_producers.rs` | Workbench authority, persistent governed-task lifecycle, deterministic accepted-run review projection, profiled claim/verification/Supervisor producers, managed agent turns, telemetry overlays | Live |
 | PTY/process lifecycle | `impulse-rs/impulse-term/src/backend.rs`, `impulse-rs/impulse-desktop/src/{runtime,daemon_ops}.rs` | Spawn, input, resize, focus, output, exit, cleanup, pre-PTY governed registration, and durable launch/exit reconciliation | Live |
+| Runtime-adapter contract | `impulse-rs/impulse-ops/src/runtime_adapter.rs`, `impulse-rs/impulse-term/src/runtime_adapter.rs` | ADR-0025 rules 4-5: six required operations, declared optional operations, emulation capped at `Mediated`; `PtyRuntimeAdapter` wraps `TerminalBackend` | Live contract; desktop launches and Ion not on it yet |
 | Dioxus cockpit | `impulse-rs/impulse-desktop/src/{desktop_host,host_bridge,host_commands,ui}.rs` | Renders backend state/evidence and dispatches acknowledged revisioned decisions; does not own or optimistically mutate durable task truth | Live host/bridge foundation |
 | Workspace registration | `impulse-rs/impulse-desktop/src/workspace.rs` | Registered filesystem targets and operator-authored project notes | Live |
 | Platform identity/launch metadata | `impulse-rs/impulse-ops/src/agent_registry.rs`, desktop runtime/MCP/host | Registry-backed open ids, fail-closed resolution, Ion builtin launch | Live; legacy closed types remain where compatibility requires them |

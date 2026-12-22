@@ -18,6 +18,8 @@ pub mod project_identity;
 /// ADR-0025 rule 16: typed refusals on the `Error` response.
 pub mod refusal;
 pub mod role_assignment;
+/// ADR-0025 rules 4 and 5: the `RuntimeAdapter` contract.
+pub mod runtime_adapter;
 pub mod task_listing;
 
 /// Shared daemon protocol version for GUI/operator workbench compatibility.

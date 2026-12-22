@@ -47,7 +47,7 @@ Impulse can set launch conditions, working-directory and project scope, process 
 - **Task** — an assignment plus acceptance and verification criteria. One session may touch more than one task, and a task may span sessions.
 - **Pane** — a cockpit viewport or terminal attachment. A pane is a view, never a security or policy boundary.
 
-Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract, a common runtime-adapter trait, and capability negotiation are future ADR work. Describe each runtime by the controls that exist for it.
+Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract and capability negotiation are future ADR work. The common runtime-adapter trait of ADR-0025 rules 4 and 5 exists (`RuntimeAdapter` in `impulse-ops`, `PtyRuntimeAdapter` in `impulse-term`), but desktop launches still drive `TerminalBackend` directly and Ion has no adapter yet. Describe each runtime by the controls that exist for it.
 
 ---
 
@@ -61,7 +61,7 @@ Workspace members in [`impulse-rs/Cargo.toml`](impulse-rs/Cargo.toml): the root 
 |------|------|
 | `impulse-rs/` | CLI, daemon, ratatui TUI, and library crate `impulse_rs` (`src/lib.rs`). Bins: `src/main.rs` (`impulse-rs`), `src/bin/ion.rs` (`ion`). CLI variants live in `src/cli.rs`; `main.rs` only parses and dispatches. |
 | `impulse-rs/impulse-ops/` | Shared control-plane protocol and models: supervisor policy, telemetry, workbench snapshots, artifacts, daemon requests, agent-platform registry. |
-| `impulse-rs/impulse-term/` | PTY, vt100, write queue, and context bridge. New PTY behavior stays framework-neutral. |
+| `impulse-rs/impulse-term/` | PTY, vt100, write queue, context bridge, and the PTY `RuntimeAdapter`. New PTY behavior stays framework-neutral. |
 | `impulse-rs/impulse-desktop/` | Dioxus cockpit, typed host bridge, workspace registry, PTY runtime, desktop MCP. It projects daemon truth. |
 | `impulse-rs/impulse-ion/` | Ion harness contract v0 (`HarnessRequest` / `HarnessResponse`, `PiAdapter`). Design history: [`impulse-rs/impulse-ion/TUI_SPEC.md`](impulse-rs/impulse-ion/TUI_SPEC.md). |
 | `impulse-rs/impulse-step-model/` | Harness-owned step-model policy (ADR-0015). |
@@ -90,7 +90,7 @@ Safety invariants in the current code:
 
 The graphical cockpit is **Dioxus Desktop + xterm.js**. It renders and invokes daemon contracts. Authoritative workbench state and policy stay in the Rust daemon. The ratatui TUI and the CLI stay first-class.
 
-`impulse-gui` / egui is frozen legacy code. It is excluded from the workspace and receives compile-maintenance only. It is not a functional fallback. Deletion waits on an honest release state (Track A / R1 in [`docs/plans/EGUI-DECOMMISSION.md`](docs/plans/EGUI-DECOMMISSION.md)), which is the same plan dated 2026-08-17. Deletion does not wait on a Dioxus-parity gate. Do not add product code, views, or egui rendering surface to `impulse-gui` or `impulse-term`.
+`impulse-gui` / egui is frozen legacy code. It is excluded from the workspace and receives compile-maintenance only. It is not a functional fallback. Deletion waits on an honest release state (Track A / R1 in [`docs/plans/EGUI-DECOMMISSION.md`](docs/plans/EGUI-DECOMMISSION.md)), which is the same plan dated 2026-08-17. Deletion does not wait on a Dioxus-parity gate. Do not add product code, views, or egui rendering surface to `impulse-gui` or to the egui surface of `impulse-term` (the modules behind its `egui` feature, such as `panel.rs` and `renderer.rs`). The framework-neutral part of `impulse-term` is live and stays in use: the PTY backend, write queue, context bridge, and the PTY `RuntimeAdapter` (ADR-0025 rules 4 and 5) live there by design.
 
 The Tauri-shaped adapter (`legacy-tauri-runtime` / `tauri-runtime` on `impulse-desktop`) is a separate compatibility layer. It stays until a packaged Dioxus app proves the host bridge and the required operator workflows. That acceptance is not the egui deletion gate.
 
