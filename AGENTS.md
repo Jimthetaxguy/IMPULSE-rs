@@ -47,7 +47,7 @@ Impulse can set launch conditions, working-directory and project scope, process 
 - **Task** — an assignment plus acceptance and verification criteria. One session may touch more than one task, and a task may span sessions.
 - **Pane** — a cockpit viewport or terminal attachment. A pane is a view, never a security or policy boundary.
 
-Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract, a common runtime-adapter trait, and capability negotiation are future ADR work. Describe each runtime by the controls that exist for it.
+Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract and capability negotiation are future ADR work. The common runtime-adapter trait of ADR-0025 rules 4 and 5 exists (`RuntimeAdapter` in `impulse-ops`, `PtyRuntimeAdapter` in `impulse-term`), but desktop launches still drive `TerminalBackend` directly and Ion has no adapter yet. Describe each runtime by the controls that exist for it.
 
 ---
 
@@ -61,7 +61,7 @@ Workspace members in [`impulse-rs/Cargo.toml`](impulse-rs/Cargo.toml): the root 
 |------|------|
 | `impulse-rs/` | CLI, daemon, ratatui TUI, and library crate `impulse_rs` (`src/lib.rs`). Bins: `src/main.rs` (`impulse-rs`), `src/bin/ion.rs` (`ion`). CLI variants live in `src/cli.rs`; `main.rs` only parses and dispatches. |
 | `impulse-rs/impulse-ops/` | Shared control-plane protocol and models: supervisor policy, telemetry, workbench snapshots, artifacts, daemon requests, agent-platform registry. |
-| `impulse-rs/impulse-term/` | PTY, vt100, write queue, and context bridge. New PTY behavior stays framework-neutral. |
+| `impulse-rs/impulse-term/` | PTY, vt100, write queue, context bridge, and the PTY `RuntimeAdapter`. New PTY behavior stays framework-neutral. |
 | `impulse-rs/impulse-desktop/` | Dioxus cockpit, typed host bridge, workspace registry, PTY runtime, desktop MCP. It projects daemon truth. |
 | `impulse-rs/impulse-ion/` | Ion harness contract v0 (`HarnessRequest` / `HarnessResponse`, `PiAdapter`). Design history: [`impulse-rs/impulse-ion/TUI_SPEC.md`](impulse-rs/impulse-ion/TUI_SPEC.md). |
 | `impulse-rs/impulse-step-model/` | Harness-owned step-model policy (ADR-0015). |

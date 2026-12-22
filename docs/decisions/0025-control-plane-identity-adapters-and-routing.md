@@ -3,7 +3,7 @@ title: "ADR-0025: Control-Plane Identity, Runtime Adapters, Capabilities, Routin
 description: Settles the eight open control-plane questions together - stable ids, a runtime adapter, capability evidence, per-project routing, role grants, and typed refusals
 status: draft
 created: 2026-12-20
-updated: 2026-12-21
+updated: 2026-12-22
 type: decision
 category: architecture
 phase: all
@@ -129,6 +129,23 @@ What remains is weaker than it should be in five places:
    `filesystem.scoped` is reported (ADR-0019). External CLIs (Claude Code, Codex, Gemini) are PTY
    adapters. Ion is an adapter too, with a native implementation, so the cockpit and the daemon
    treat every runtime the same way.
+
+   *Built so far (rules 4 and 5, first step):* the contract and the PTY adapter, with no change to
+   existing launches. `impulse-ops::runtime_adapter` holds the synchronous `RuntimeAdapter` trait
+   (the six operations, plus `status` as the fold of `observe`'s events, and the four optional
+   operations defaulting to `Unsupported`), the validated `RuntimeInstanceId`, the
+   `RuntimeDescriptor` (platform, `pty` or `native` transport, optional version, and each optional
+   operation as `native` or `emulated`), `LaunchSpec`, `RuntimeEvent`, and `RuntimeStatus`.
+   `capability_enforcement` lowers a registry level to the weakest declared operation a capability
+   depends on, so an emulated operation yields at most `Mediated` and an undeclared one
+   `Unsupported`; it never raises the registry's level. `impulse-term::PtyRuntimeAdapter` wraps
+   `TerminalBackend` (same environment scrub, working-directory check, and size clamp) and adds an
+   ordered event stream (`Started` with the pid, output, `Exited` with code or signal) and
+   termination that sends `SIGTERM` to the child's process group and `SIGKILL` after the grace
+   period. It declares no optional operations. Still to do: moving `DesktopRuntime::spawn_agent`
+   onto the adapter, and the Ion adapter, which needs an in-process driver for the `ion_repl` loop
+   (the cockpit launches Ion today as the `ion` binary in a PTY, and `impulse-ion` is the separate
+   one-shot verification harness, not this runtime).
 
 ### Capabilities (open direction 3)
 

@@ -48,7 +48,9 @@ The engine that executes an agent role. External runtimes are wrapped CLI harnes
 Claude Code or Codex); Ion is a native direct-provider/tool-loop runtime.
 - **Closest in code:** `impulse-desktop/src/runtime.rs`, `src/agent/`, `src/ion_repl/`, and
   `src/llm_backends/`.
-- **Boundary:** there is not yet one common runtime-adapter trait or capability-negotiation protocol.
+- **Boundary:** the common runtime-adapter trait exists (ADR-0025 rules 4-5) with a PTY
+  implementation only, not yet used by desktop launches; there is no capability-negotiation
+  protocol yet.
 
 ### agent platform id — `[code]`
 An open, validated string identity (`AgentPlatformId`) owned by `AgentRegistry` across desktop,

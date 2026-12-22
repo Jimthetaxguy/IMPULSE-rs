@@ -5499,6 +5499,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "eframe",
+ "impulse-ops",
+ "libc",
  "log",
  "parking_lot",
  "portable-pty",

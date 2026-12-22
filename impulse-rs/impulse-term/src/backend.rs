@@ -510,6 +510,58 @@ impl TerminalBackend {
         self.child.lock().process_id()
     }
 
+    /// The child's exit status once it has exited and been reaped, polling
+    /// without blocking. Repeated calls after the exit return the same status.
+    pub fn try_exit_status(&self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+        let status = self.child.lock().try_wait()?;
+        if status.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+        }
+        Ok(status)
+    }
+
+    /// Send `signal` to the child's process group, unless the child has
+    /// already exited. Returns `Ok(false)` when it had exited (nothing was
+    /// sent) and `Ok(true)` when the signal was delivered.
+    ///
+    /// portable-pty starts the child with `setsid`, so its process group id is
+    /// its pid and the group holds the child and whatever it started in the
+    /// terminal. The check and the signal happen under the child lock, which
+    /// every reap also takes, so the pid cannot be reaped and reused between
+    /// them.
+    #[cfg(unix)]
+    pub fn signal_process_group(&self, signal: i32) -> std::io::Result<bool> {
+        let mut child = self.child.lock();
+        if child.try_wait()?.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let pgid = child
+            .process_id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            // `kill(0, ..)` and `kill(-1, ..)` would reach this process's own
+            // group or every process the user owns.
+            .filter(|pgid| *pgid > 1)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "'{}' has no process id that can be signalled",
+                    self.command
+                ))
+            })?;
+        // SAFETY: plain syscall; `-pgid` names only the child's own process
+        // group (see above), and `pgid > 1` was checked.
+        if unsafe { libc::kill(-pgid, signal) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        // The child may have exited between the check and the signal.
+        if child.try_wait()?.is_some() {
+            self.alive.store(false, Ordering::Relaxed);
+            return Ok(false);
+        }
+        Err(error)
+    }
+
     /// The command that was spawned.
     pub fn command(&self) -> &str {
         &self.command
