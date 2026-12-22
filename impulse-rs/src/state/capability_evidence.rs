@@ -1,4 +1,6 @@
-//! The daemon's path for capability evidence (ADR-0025 rules 7 and 8).
+//! Operator-class recording of capability evidence (ADR-0025 rules 7 and 8):
+//! the evidence mutation is written by the daemon's own system actor and is
+//! accepted over the socket only from an operator-class connection.
 //!
 //! A launcher probes the runtime ([`impulse_ops::capability_evidence::probe_at_launch`])
 //! and hands the evidence here. It is recorded on the governed task through the
@@ -98,7 +100,11 @@ impl State {
     /// moves to `escalated` when the evidence lowers a mandatory capability its
     /// role depends on; the returned record says what was lowered. Recording
     /// the same evidence again replays and changes nothing.
-    pub fn record_capability_evidence(
+    ///
+    /// Private on purpose: it escalates without stopping anything, so callers
+    /// go through [`Self::apply_capability_evidence`], which also stops the
+    /// running instance it is given.
+    fn record_capability_evidence(
         &self,
         project_id: &str,
         task_id: &GovernedTaskId,
@@ -197,7 +203,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::state::governed_task::tests::state;
+    use crate::state::governed_task::tests::{self as governed_tests, state};
 
     const PLATFORM: &str = "codex";
 
@@ -327,7 +333,7 @@ mod tests {
         }
     }
 
-    fn running<'a>(
+    fn running_instance<'a>(
         adapter: &'a Stoppable,
         instance: &'a RuntimeInstanceId,
     ) -> Option<RunningInstance<'a>> {
@@ -352,7 +358,7 @@ mod tests {
                 &project,
                 &task.id,
                 lowered.clone(),
-                running(&adapter, &instance),
+                running_instance(&adapter, &instance),
             )
             .unwrap();
         assert_eq!(outcome.task.review_state, GovernedReviewState::Escalated);
@@ -393,7 +399,7 @@ mod tests {
                 &project,
                 &task.id,
                 evidence("2.0.1", Some(EnforcementStrength::Unsupported)),
-                running(&adapter, &instance),
+                running_instance(&adapter, &instance),
             )
             .unwrap();
         assert!(!later.record.escalated);
@@ -448,7 +454,7 @@ mod tests {
                     &project,
                     &task.id,
                     evidence,
-                    running(&adapter, &instance),
+                    running_instance(&adapter, &instance),
                 )
                 .unwrap();
             assert_eq!(
@@ -509,6 +515,158 @@ mod tests {
             .unwrap();
         assert_eq!(unchanged.revision, task.revision);
         assert!(unchanged.capability_evidence.is_empty());
+    }
+
+    fn mark_running(state: &State, task: &GovernedTaskRun) -> GovernedTaskRun {
+        state
+            .mutate_governed_task(governed_tests::mutation(
+                task,
+                &format!("running-{}", task.id),
+                GovernedTaskMutation::MarkRunning {
+                    actor: governed_tests::actor(GovernedActorKind::System, "desktop"),
+                },
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_downgrade_escalated_task_keeps_its_checkout_until_the_runtime_exit_is_recorded() {
+        let (_dir, state) = state();
+        let registered = register(&state, "task-running");
+        let project = state.governed_project_id();
+        let running = mark_running(&state, &registered);
+        assert_eq!(running.execution_state, GovernedExecutionState::Running);
+        let adapter = Stoppable::default();
+        let instance = RuntimeInstanceId::try_new("pty-3").unwrap();
+
+        let outcome = state
+            .apply_capability_evidence(
+                &project,
+                &running.id,
+                evidence("2.0.0", Some(EnforcementStrength::Advisory)),
+                running_instance(&adapter, &instance),
+            )
+            .unwrap();
+        assert_eq!(outcome.task.review_state, GovernedReviewState::Escalated);
+        assert_eq!(
+            outcome.task.execution_state,
+            GovernedExecutionState::Running
+        );
+        assert!(
+            !crate::state::staged_worktree_is_discardable(&outcome.task),
+            "escalated while the Builder may still be writing: not discardable"
+        );
+
+        let exited = state
+            .mutate_governed_task(governed_tests::mutation(
+                &outcome.task,
+                "exited-task-running",
+                GovernedTaskMutation::MarkRuntimeExited {
+                    actor: governed_tests::actor(GovernedActorKind::System, "desktop"),
+                    reason: Some("stopped after a capability downgrade".to_string()),
+                    exit_kind: Default::default(),
+                },
+            ))
+            .unwrap();
+        assert_eq!(exited.review_state, GovernedReviewState::Escalated);
+        assert!(crate::state::staged_worktree_is_discardable(&exited));
+    }
+
+    #[test]
+    fn a_downgrade_escalates_a_task_awaiting_the_operator() {
+        let (_dir, state) = state();
+        let registered = register(&state, "task-operator");
+        let project = state.governed_project_id();
+        let running = mark_running(&state, &registered);
+        let claimed = governed_tests::claim(&state, &running, "claim-operator");
+        let verified = governed_tests::verify(
+            &state,
+            &claimed,
+            "verify-operator",
+            impulse_ops::governed_task::GovernedVerificationOutcome::Passed,
+        );
+        let judged = governed_tests::recommend_accept(&state, &verified, "review-operator");
+        assert_eq!(judged.review_state, GovernedReviewState::AwaitingOperator);
+
+        let outcome = state
+            .apply_capability_evidence(
+                &project,
+                &judged.id,
+                evidence("2.0.0", Some(EnforcementStrength::Unsupported)),
+                None,
+            )
+            .unwrap();
+        assert!(outcome.record.escalated);
+        assert_eq!(outcome.task.review_state, GovernedReviewState::Escalated);
+        assert_eq!(
+            outcome.task.events.last().unwrap().kind,
+            GovernedTaskEventKind::CapabilityDowngraded
+        );
+    }
+
+    #[test]
+    fn evidence_on_a_task_without_role_compatibility_is_recorded_and_changes_nothing() {
+        let (_dir, state) = state();
+        let workspace = state
+            .canonical_project_root()
+            .unwrap()
+            .display()
+            .to_string();
+        let registration = GovernedTaskRegistration::builder(
+            "register-task-no-role",
+            "task-no-role",
+            state.governed_project_id(),
+            workspace,
+            "Review the change",
+            "worker-1",
+            PLATFORM,
+        )
+        .build()
+        .unwrap();
+        let task = state.register_governed_task(registration).unwrap();
+        assert!(task.role_compatibility.is_none());
+        let project = state.governed_project_id();
+        let adapter = Stoppable::default();
+        let instance = RuntimeInstanceId::try_new("pty-4").unwrap();
+
+        // Evidence that would lower a mandatory capability, and evidence for
+        // another runtime kind: with nothing recorded to compare against,
+        // both are recorded and neither escalates nor stops anything.
+        let mut foreign = evidence("1.0.0", Some(EnforcementStrength::Unsupported));
+        foreign.platform = AgentPlatformId::try_new("gemini").unwrap();
+        for (index, evidence) in [
+            evidence("2.0.0", Some(EnforcementStrength::Unsupported)),
+            foreign,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outcome = state
+                .apply_capability_evidence(
+                    &project,
+                    &task.id,
+                    evidence,
+                    running_instance(&adapter, &instance),
+                )
+                .unwrap();
+            assert!(outcome.record.lowered.is_empty());
+            assert!(!outcome.record.escalated);
+            assert!(outcome.termination.is_none());
+            assert_eq!(
+                outcome.task.review_state,
+                GovernedReviewState::AwaitingClaim
+            );
+            assert_eq!(
+                outcome.task.execution_state,
+                GovernedExecutionState::Registered
+            );
+            assert_eq!(outcome.task.capability_evidence.len(), index + 1);
+            assert_eq!(
+                outcome.task.events.last().unwrap().kind,
+                GovernedTaskEventKind::CapabilityEvidenceRecorded
+            );
+        }
+        assert!(adapter.terminated.lock().unwrap().is_empty());
     }
 
     fn ledger_path(state: &State) -> std::path::PathBuf {

@@ -173,7 +173,8 @@ What remains is weaker than it should be in five places:
    absent evidence. `PtyRuntimeAdapter::with_version_probe` declares it and runs the launch's
    program with configured arguments (such as `--version`), outside the PTY, with no shell, the
    launch's environment scrub and overlay, closed stdin, and a bounded wait that kills the probe's
-   process group; the first nonblank output line is the version. It observes no capability levels,
+   process group; the first nonblank output line is the version, read as soon as it arrives, and
+   once the probe exits its process group is killed so nothing it left running outlives it. It observes no capability levels,
    so today evidence can only record a version or its absence. The governed ledger gains the
    operator-class `RecordCapabilityEvidence` mutation (actor `system`), stored as
    `capability_evidence` records on the task (serde-defaulted, so old ledgers load unchanged) and
@@ -194,12 +195,16 @@ What remains is weaker than it should be in five places:
    recorded with a `capability_evidence_recorded` event and the review stays. What was lowered and
    whether it escalated are stored on the record and re-derived on replay, so a stored value that
    disagrees fails the ledger closed. Evidence naming another runtime kind than the task's is
-   refused. `probe_at_launch` probes at every launch and sets `replaces_version` when the previous
+   refused only when the task has role compatibility recorded; a task with none has no runtime kind
+   to compare against, so such evidence is recorded and lowers nothing. `probe_at_launch` probes at every launch and sets `replaces_version` when the previous
    launch of the same runtime kind recorded another version (`State::latest_capability_evidence`
    finds it); `reevaluate` re-probes mid-run only when an adapter reports a version that differs
    from the recorded one. `State::apply_capability_evidence` records through the ordinary mutation
    path under a request id derived from the task and the evidence, so a repeat replays, and then
-   calls the adapter's `terminate` on a running instance when the evidence lowered a dependency.
+   calls the adapter's `terminate` on a running instance when the evidence lowered a dependency;
+   the record-only step is private to it. A task escalated by a downgrade keeps its staged worktree
+   until its runtime's exit is recorded, since the Builder may still be writing in it; escalations
+   by the loop contract or a supervisor verdict are discardable as before.
    Still to do: the live wiring. Desktop launches do not go through `RuntimeAdapter` yet (rule 5),
    so nothing probes at a real launch, records the result, or terminates a real instance; that
    lands with moving `DesktopRuntime::spawn_agent` onto the adapter. No adapter reports a version

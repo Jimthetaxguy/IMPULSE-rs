@@ -77,15 +77,24 @@ fn remove_inherited_impulse_env<I>(command: &mut CommandBuilder, inherited_keys:
 where
     I: IntoIterator<Item = OsString>,
 {
-    for key in inherited_keys {
-        let rendered = key.to_string_lossy();
-        if rendered
+    for key in inherited_impulse_env_keys(inherited_keys) {
+        command.env_remove(&key);
+    }
+}
+
+/// The keys among `inherited_keys` that a launched process must not inherit:
+/// every `IMPULSE_*` key, matched without regard to case. Shared by the PTY
+/// launch ([`remove_inherited_impulse_env`]) and the runtime adapter's version
+/// probe, so both scrub exactly the same set.
+pub(crate) fn inherited_impulse_env_keys<I>(inherited_keys: I) -> impl Iterator<Item = OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    inherited_keys.into_iter().filter(|key| {
+        key.to_string_lossy()
             .get(.."IMPULSE_".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IMPULSE_"))
-        {
-            command.env_remove(&key);
-        }
-    }
+    })
 }
 
 /// Owns a PTY process and its vt100 parser. The reader thread runs in the

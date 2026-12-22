@@ -2493,6 +2493,14 @@ pub(crate) fn staged_worktree_is_discardable(task: &GovernedTaskRun) -> bool {
     {
         return true;
     }
+    // ADR-0025 rule 8: a capability downgrade escalates mid-work, while the
+    // Builder may still be writing in the checkout. The escalation is
+    // terminal, but the checkout is kept until the runtime's exit is
+    // recorded. Keep this clause identical to
+    // `impulse_ops::governed_wiring::staged_worktree_is_discardable`.
+    if impulse_ops::governed_wiring::escalated_by_capability_downgrade_while_running(task) {
+        return false;
+    }
     // A worktree whose shared-configuration pin this build cannot compare —
     // absent, or recorded under a superseded digest scheme — can never be
     // promoted, so discarding it is the only way forward. A Builder still
@@ -2813,7 +2821,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    fn actor(kind: GovernedActorKind, id: &str) -> GovernedActor {
+    pub(crate) fn actor(kind: GovernedActorKind, id: &str) -> GovernedActor {
         GovernedActor {
             kind,
             id: id.to_string(),
@@ -2901,7 +2909,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn mutation(
+    pub(crate) fn mutation(
         task: &GovernedTaskRun,
         request_id: &str,
         mutation: GovernedTaskMutation,
@@ -2944,7 +2952,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn claim(state: &State, task: &GovernedTaskRun, request_id: &str) -> GovernedTaskRun {
+    pub(crate) fn claim(
+        state: &State,
+        task: &GovernedTaskRun,
+        request_id: &str,
+    ) -> GovernedTaskRun {
         let request = mutation(
             task,
             request_id,
@@ -2961,7 +2973,7 @@ pub(crate) mod tests {
         state.mutate_governed_task(request).unwrap()
     }
 
-    fn verify(
+    pub(crate) fn verify(
         state: &State,
         task: &GovernedTaskRun,
         request_id: &str,
@@ -2999,7 +3011,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn recommend_accept(
+    pub(crate) fn recommend_accept(
         state: &State,
         task: &GovernedTaskRun,
         request_id: &str,

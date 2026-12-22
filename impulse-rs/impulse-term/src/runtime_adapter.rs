@@ -46,7 +46,9 @@
 //! without a shell, with the same `IMPULSE_*` scrub and `env` overlay as a
 //! launch, stdin closed, and a bounded wait. The first nonblank line of its
 //! output is the version. A probe that cannot start, times out, exits nonzero
-//! or prints nothing is recorded as a failed probe, which lowers nothing. The
+//! or prints nothing is recorded as a failed probe, which lowers nothing. Once
+//! the probe exits, its process group is killed, so nothing it started in the
+//! background outlives it or holds its output open. The
 //! probe observes no capability levels, so its evidence can never raise one.
 //!
 //! The desktop runtime still drives `TerminalBackend` directly; moving it onto
@@ -369,7 +371,7 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
 
 /// Run the version probe and return the version, or why there is none.
 fn run_version_probe(spec: &LaunchSpec, probe: &VersionProbe) -> Result<String, String> {
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     use std::process::{Command, Stdio};
 
     let mut command = Command::new(&spec.program);
@@ -389,14 +391,8 @@ fn run_version_probe(spec: &LaunchSpec, probe: &VersionProbe) -> Result<String, 
     }
     // The same environment policy as a launch: no inherited `IMPULSE_*`
     // variable, then the launch's own overlay.
-    for (key, _) in std::env::vars_os() {
-        let rendered = key.to_string_lossy();
-        if rendered
-            .get(.."IMPULSE_".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IMPULSE_"))
-        {
-            command.env_remove(&key);
-        }
+    for key in crate::backend::inherited_impulse_env_keys(std::env::vars_os().map(|(key, _)| key)) {
+        command.env_remove(&key);
     }
     command.envs(&spec.env);
     #[cfg(unix)]
@@ -409,17 +405,41 @@ fn run_version_probe(spec: &LaunchSpec, probe: &VersionProbe) -> Result<String, 
         .spawn()
         .map_err(|error| format!("could not start `{}`: {error}", spec.program))?;
     let stdout = child.stdout.take();
-    let (output_sender, output_receiver) = mpsc::channel::<Vec<u8>>();
+    // The reader sends the first nonblank line as soon as it arrives (or
+    // `None` at end of output), so a version is never held back by a process
+    // that keeps the pipe open.
+    let (line_sender, line_receiver) = mpsc::channel::<Option<String>>();
     let reader = std::thread::Builder::new()
         .name("pty-version-probe".to_string())
         .spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(stdout) = stdout {
-                let _ = stdout
-                    .take(MAX_PROBE_OUTPUT_BYTES as u64)
-                    .read_to_end(&mut bytes);
+            let Some(stdout) = stdout else {
+                let _ = line_sender.send(None);
+                return;
+            };
+            let mut output = std::io::BufReader::new(stdout.take(MAX_PROBE_OUTPUT_BYTES as u64));
+            let mut version = None;
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match output.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(found) = version_line(&line) {
+                            version = Some(found);
+                            break;
+                        }
+                    }
+                }
             }
-            let _ = output_sender.send(bytes);
+            let found = version.is_some();
+            let _ = line_sender.send(version);
+            if found {
+                // Keep reading, within the same cap, until the output closes:
+                // a probe that prints more after its version would otherwise
+                // hit a broken pipe and exit nonzero. The output closes once
+                // the probe exits and its process group is killed below.
+                let _ = std::io::copy(&mut output, &mut std::io::sink());
+            }
         });
     if let Err(error) = reader {
         kill_probe(&mut child);
@@ -442,29 +462,36 @@ fn run_version_probe(spec: &LaunchSpec, probe: &VersionProbe) -> Result<String, 
         }
         std::thread::sleep(POLL_INTERVAL);
     };
-    // A process the probe left running can hold its output open; read what
-    // arrived and stop waiting after a short drain.
-    let output = output_receiver
-        .recv_timeout(OUTPUT_DRAIN)
-        .unwrap_or_default();
+    // The probe has exited. Anything it started and left behind in its group
+    // (a background helper holding stdout open, say) is ended now, which also
+    // closes the output so the reader thread finishes.
+    #[cfg(unix)]
+    kill_exited_probe_group(child.id());
     if !status.success() {
         return Err(match status.code() {
             Some(code) => format!("exited with status {code}"),
             None => "ended by a signal".to_string(),
         });
     }
-    let text = String::from_utf8_lossy(&output);
-    let line = text
-        .lines()
-        .map(|line| {
-            line.chars()
-                .filter(|character| !character.is_control())
-                .collect::<String>()
-        })
-        .map(|line| line.trim().to_string())
-        .find(|line| !line.is_empty())
+    // The line is normally already sent; the drain only covers output still
+    // in flight when the probe exited.
+    let line = line_receiver
+        .recv_timeout(OUTPUT_DRAIN)
+        .ok()
+        .flatten()
         .ok_or_else(|| "printed no version".to_string())?;
     Ok(truncate_to_bytes(&line, MAX_EVIDENCE_VERSION_BYTES).to_string())
+}
+
+/// One line of probe output with control characters removed and trimmed, or
+/// `None` when nothing is left.
+fn version_line(line: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(line)
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 /// Kill a probe that overran or failed, and reap it. Called only before the
@@ -479,12 +506,32 @@ fn kill_probe(child: &mut std::process::Child) {
 /// `SIGKILL` the probe's process group, which also ends anything it started.
 #[cfg(unix)]
 fn kill_probe_group(child: &std::process::Child) {
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: `kill` takes plain integers; a negative pid names the group
-        // the probe leads (it was spawned with `process_group(0)`).
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+    signal_probe_group(child.id());
+}
+
+/// `SIGKILL` whatever is left of an exited probe's process group: anything it
+/// started and left running, such as a helper still holding its output open.
+///
+/// The probe itself is already reaped. Its pid still names only its own group
+/// while any member of that group is alive, because POSIX does not hand out a
+/// pid that is in use as a process group id. When nothing is left, the group
+/// is gone and `kill` fails with `ESRCH`, which is ignored.
+#[cfg(unix)]
+fn kill_exited_probe_group(pid: u32) {
+    signal_probe_group(pid);
+}
+
+#[cfg(unix)]
+fn signal_probe_group(pid: u32) {
+    let Some(pgid) = libc::pid_t::try_from(pid).ok().filter(|pgid| *pgid > 1) else {
+        // `kill(0, ..)` and `kill(-1, ..)` would reach this process's own
+        // group or every process the user owns.
+        return;
+    };
+    // SAFETY: `kill` takes plain integers; `-pgid` names the group the probe
+    // leads (it was spawned with `process_group(0)`), and `pgid > 1`.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
     }
 }
 

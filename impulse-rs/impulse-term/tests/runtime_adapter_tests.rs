@@ -540,6 +540,64 @@ fn the_version_probe_times_out_within_its_bound_and_lowers_nothing() {
     );
 }
 
+/// Whether `pid` has ended: no such process, or only a zombie waiting for
+/// whichever process adopted it to reap it.
+fn process_ended(pid: i32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let stat = stat.trim();
+    stat.is_empty() || stat.starts_with('Z')
+}
+
+#[test]
+fn the_version_probe_keeps_its_version_and_ends_a_background_child_holding_stdout() {
+    let pid_file = std::env::temp_dir().join(format!(
+        "impulse-probe-background-{}-{:?}",
+        std::process::id(),
+        Instant::now()
+    ));
+    // Prints the version, leaves a background `sleep` holding stdout open,
+    // and exits successfully at once.
+    let script = format!(
+        "echo 'stub-cli 4.5.6'; sleep 30 & echo $! > '{}'; exit 0",
+        pid_file.display()
+    );
+    let started = Instant::now();
+    let evidence = probing(&["-c", &script], PROBE_TIMEOUT)
+        .probe(&sh("ignored by the probe"))
+        .unwrap();
+    let elapsed = started.elapsed();
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the stub wrote its background pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    let _ = std::fs::remove_file(&pid_file);
+
+    let deadline = Instant::now() + WAIT;
+    while !process_ended(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ended = process_ended(pid);
+    if !ended {
+        // Do not leave it behind when the assertion below fails.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+
+    assert_eq!(evidence.outcome, ProbeOutcome::Ok, "{evidence:?}");
+    assert_eq!(evidence.version.as_deref(), Some("stub-cli 4.5.6"));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the version waited on the background child: {elapsed:?}"
+    );
+    assert!(ended, "the background child outlived the probe");
+}
+
 #[test]
 fn the_version_probe_records_nonzero_exits_silence_and_missing_programs_as_failures() {
     let reason = failure_reason(
@@ -562,7 +620,7 @@ fn the_version_probe_records_nonzero_exits_silence_and_missing_programs_as_failu
 }
 
 #[test]
-fn the_version_probe_runs_no_shell_and_scrubs_impulse_variables_like_a_launch() {
+fn the_version_probe_runs_no_shell_and_refuses_the_forbidden_key() {
     // Arguments reach the program verbatim: nothing expands `$HOME` or `;`.
     let echo = LaunchSpec::new("/bin/echo", RuntimeSize { rows: 24, cols: 80 });
     let evidence = probing(&["$HOME;", "`id`"], PROBE_TIMEOUT)
@@ -570,21 +628,9 @@ fn the_version_probe_runs_no_shell_and_scrubs_impulse_variables_like_a_launch() 
         .unwrap();
     assert_eq!(evidence.version.as_deref(), Some("$HOME; `id`"));
 
-    std::env::set_var("IMPULSE_PROBE_TEST_INHERITED", "leaked");
-    let mut spec = sh("");
-    spec.env
-        .insert("PROBE_TEST_OVERLAY".to_string(), "overlaid".to_string());
-    let evidence = probing(
-        &[
-            "-c",
-            "echo \"${IMPULSE_PROBE_TEST_INHERITED:-scrubbed}-${PROBE_TEST_OVERLAY:-missing}\"",
-        ],
-        PROBE_TIMEOUT,
-    )
-    .probe(&spec)
-    .unwrap();
-    std::env::remove_var("IMPULSE_PROBE_TEST_INHERITED");
-    assert_eq!(evidence.version.as_deref(), Some("scrubbed-overlaid"));
+    // The `IMPULSE_*` scrub and the overlay are checked in
+    // `tests/runtime_adapter_probe_env.rs`, a binary of its own: that test
+    // sets a process-wide variable, which would race the tests here.
 
     // The forbidden key is refused before anything runs.
     let mut forbidden = sh("");

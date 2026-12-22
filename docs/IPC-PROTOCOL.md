@@ -85,7 +85,9 @@ serde-defaulted `capability_evidence` list, omitted while empty, and two event k
 `capability_evidence_recorded` and `capability_downgraded`; the second moves review to `escalated`.
 No request or response variant is added, but an older client fails to parse a task that holds one
 of the new event kinds, as at v8. A ledger holding evidence is written at schema version 3, which an
-older daemon refuses by version.
+older daemon refuses by version. Today nothing records evidence at a real launch; once launches do,
+a ledger moves to schema version 3 on its first evidence record, and from then on an older binary
+refuses to load it. There is no rollback: downgrading means giving up that ledger.
 
 **Upgrading from v12:** v13 (ADR-0025 rule 16) adds an optional `refusal` object to the `Error`
 response: a typed `code` (`RevisionConflict`, `Unauthorized`, `ProjectMismatch`, `NotFound`, or
