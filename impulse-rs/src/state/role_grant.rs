@@ -184,6 +184,18 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_succeeds_even_after_the_policy_stops_parsing() {
+        let (_dir, state) = state();
+        let task = register(&state, "task-replay", Some("reviewer")).unwrap();
+        set_policy(
+            &state,
+            json!({ "roles": { "reviewer": { "tool_capabilities": null } } }),
+        );
+        let replay = register(&state, "task-replay", Some("reviewer")).unwrap();
+        assert_eq!(replay.role_grant, task.role_grant);
+    }
+
+    #[test]
     fn an_orchestrator_cannot_be_granted_the_network() {
         let (_dir, state) = state();
         let task = register(
@@ -249,7 +261,7 @@ mod tests {
 
         let mut unsorted = ledger.clone();
         unsorted["tasks"][id]["role_grant"]["context_scopes"] =
-            json!(["project_blackboard", "project_memory"]);
+            json!(["project_memory", "project_blackboard"]);
         let error = reload_error(&state, &unsorted);
         assert!(error.contains("canonical"), "{error}");
 

@@ -1499,9 +1499,11 @@ fn require_idempotent_fingerprint(
     Ok(())
 }
 
-/// A stored grant must be what the daemon would have written: canonical, within
+/// A stored grant must have a shape the daemon could write: canonical, within
 /// rule 14, for the task's own role and verification profile, and present only
-/// with a role assignment.
+/// with a role assignment. A hand edit that stays within those limits still
+/// loads; and a task with a role but no grant is either legacy or edited, so
+/// enforcement must read it as granting nothing.
 fn require_stored_role_grant(task: &GovernedTaskRun) -> Result<()> {
     let Some(grant) = &task.role_grant else {
         return Ok(());
@@ -1536,7 +1538,7 @@ impl State {
     /// `role_grants` policy. A policy that doesn't parse refuses the
     /// registration rather than falling back to defaults, so a typo can't
     /// quietly change what a role may use.
-    fn resolve_role_grant(
+    pub(crate) fn resolve_role_grant(
         &self,
         assignment: &impulse_ops::role_assignment::AgentRoleAssignment,
         verification_profile: Option<impulse_ops::governed_task::GovernedVerificationProfile>,

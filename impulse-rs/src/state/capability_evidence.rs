@@ -714,6 +714,14 @@ mod tests {
             .remove("role_grant");
         let error = reload_error(&state, &downgraded);
         assert!(error.contains("capability evidence"), "{error}");
+        let mut evidence_only = downgraded.clone();
+        evidence_only["schema_version"] = serde_json::json!(3);
+        std::fs::write(
+            ledger_path(&state),
+            serde_json::to_vec(&evidence_only).unwrap(),
+        )
+        .unwrap();
+        State::new(state.storage().base_path().to_path_buf()).unwrap();
 
         // What the evidence lowered is re-derived on load; a stored value that
         // disagrees fails closed.

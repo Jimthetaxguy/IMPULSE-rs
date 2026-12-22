@@ -237,6 +237,14 @@ pub(crate) fn register_governed_task(
             .context("failed to replay a recorded staged governed registration");
     }
 
+    // Resolve the grant before the checkout exists, so a policy that doesn't
+    // parse is refused without a `git worktree add` and its rollback. The
+    // registration below resolves it again under the ledger lock and records
+    // that one.
+    if let Some(assignment) = &registration.role_assignment {
+        state.resolve_role_grant(assignment, registration.verification_profile)?;
+    }
+
     let provisional = provisional_staged_task(&registration)?;
     let staged = crate::governed_producers::materialize_staged_worktree(&provisional)
         .context("failed to materialize the staged worktree for this registration")?;

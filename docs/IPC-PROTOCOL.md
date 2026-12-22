@@ -83,11 +83,12 @@ task: what its assigned role may use (tool capabilities, credential reference na
 context scopes, verification profile), resolved by the daemon at registration from the role and the
 `role_grants` section of `.impulse/config.json`, and never changed afterwards. No request or
 response variant is added, and an older client ignores the field. A section that does not parse
-refuses the registration of a task with a role; a task without one does not read it. A ledger
-holding a grant is written at schema version 4, which an older daemon refuses by version. Every
-desktop launch with a verification profile assigns the Builder role, so the first such launch on
-v15 moves the ledger to version 4, and from then on an older binary refuses to load it. There is no
-rollback: downgrading means giving up that ledger.
+refuses the registration of a task with a role, and so does a `config.json` that does not parse at
+all; a task without a role does not read it. A ledger holding a grant is written at schema version
+4, which an older daemon refuses by version. Every governed desktop launch assigns the Builder
+role, so the first such launch on v15 moves the ledger to version 4, and from then on an older
+binary refuses to load it, although nothing enforces the grant yet. There is no rollback:
+downgrading means giving up that ledger.
 
 **Upgrading from v13:** v14 (ADR-0025 rules 7 and 8) adds the `RecordCapabilityEvidence` governed
 mutation, which records a runtime probe's evidence on a task and is operator-class (a non-operator
