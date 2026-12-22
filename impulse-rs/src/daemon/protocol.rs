@@ -433,7 +433,10 @@ mod tests {
         // adds the read-only ListBlackboardEntries and ReadBlackboardEntry.
         // v12 (ADR-0025 rule 17) adds the read-only ListGovernedTasksPage.
         // v13 (ADR-0025 rule 16) adds the optional typed `refusal` on Error.
-        assert_eq!(PROTOCOL_VERSION, 13);
+        // v14 (ADR-0025 rules 7 and 8) adds the operator-class
+        // RecordCapabilityEvidence mutation, its two event kinds, and the
+        // serde-defaulted `capability_evidence` records on a governed task.
+        assert_eq!(PROTOCOL_VERSION, 14);
     }
 
     #[test]

@@ -49,8 +49,10 @@ Claude Code or Codex); Ion is a native direct-provider/tool-loop runtime.
 - **Closest in code:** `impulse-desktop/src/runtime.rs`, `src/agent/`, `src/ion_repl/`, and
   `src/llm_backends/`.
 - **Boundary:** the common runtime-adapter trait exists (ADR-0025 rules 4-5) with a PTY
-  implementation only, not yet used by desktop launches; there is no capability-negotiation
-  protocol yet.
+  implementation only, not yet used by desktop launches. Capability evidence (rules 7-8,
+  `impulse-ops/src/capability_evidence.rs`, `src/state/capability_evidence.rs`) can only lower a
+  registry level and escalates a governed task whose mandatory capability it lowers; nothing
+  probes at a live launch yet.
 
 ### agent platform id — `[code]`
 An open, validated string identity (`AgentPlatformId`) owned by `AgentRegistry` across desktop,
@@ -228,6 +230,9 @@ Unix socket.
 - **Refusal wire:** protocol v13 adds an optional `refusal: {code, current_revision?}` to `Error`
   (ADR-0025 rule 16) for revision conflicts, operator-class refusals, project mismatches, missing
   records, and malformed requests. The message is unchanged; any other error omits the field.
+- **Capability evidence wire:** protocol v14 adds the operator-class `RecordCapabilityEvidence`
+  governed mutation, `capability_evidence` records on a task, and the `capability_evidence_recorded`
+  and `capability_downgraded` events (ADR-0025 rules 7 and 8).
 
 ### managed agent turn — `[code]`
 One exclusive, bounded use of the cached `ImpulseAgent`. Concurrent turns fail fast with typed

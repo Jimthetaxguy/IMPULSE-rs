@@ -160,12 +160,50 @@ What remains is weaker than it should be in five places:
    adapter cannot run, lowers nothing but is recorded as absent evidence. This amends ADR-0010 rule
    3, which named probes as an excluded source: a probe is still not a source of trust, only of
    evidence that can reduce it.
+
+   *Built so far (rules 7 and 8, first step):* the evidence types, the probe operation, the ledger
+   record, and the downgrade transition, with no change to existing launches.
+   `impulse-ops::capability_evidence` holds `CapabilityEvidence` (runtime kind, optional instance,
+   optional version, RFC 3339 `probed_at`, outcome `ok`, `failed` with a reason, or `unavailable`,
+   per-capability observed level or absent, and `replaces_version`) and `effective_level`, the
+   lower of the registry level and the observed one, with absent evidence ignored; a probe that did
+   not succeed reads as absent for every capability, so it lowers nothing. `probe` is a fifth
+   optional `RuntimeAdapter` operation, declared like the others and `Unsupported` by default, and
+   `run_probe` turns every probe error, invalid value, or report about another runtime kind into
+   absent evidence. `PtyRuntimeAdapter::with_version_probe` declares it and runs the launch's
+   program with configured arguments (such as `--version`), outside the PTY, with no shell, the
+   launch's environment scrub and overlay, closed stdin, and a bounded wait that kills the probe's
+   process group; the first nonblank output line is the version. It observes no capability levels,
+   so today evidence can only record a version or its absence. The governed ledger gains the
+   operator-class `RecordCapabilityEvidence` mutation (actor `system`), stored as
+   `capability_evidence` records on the task (serde-defaulted, so old ledgers load unchanged) and
+   ledger schema version 3, written only once a ledger holds such a record. Protocol v14.
 8. **Evidence goes stale on change, and a downgrade stops work.** Evidence is fresh for one launch.
    The daemon re-evaluates when the runtime's binary version changes between launches, and, for
    adapters that can report it, mid-run. If a re-evaluation lowers a capability a governed task
    depends on, the daemon stops the instance with `terminate` and moves the task to the existing
    `escalated` review state with an event naming the lowered capability. Continuing the work is a
    linked task under rule 3, which the operator starts.
+
+   *Built so far (rule 8, first step):* a capability "the task depends on" is a **mandatory**
+   requirement in the task's recorded role compatibility; evidence that brings its effective level
+   below the role's minimum is a downgrade. Lowering an optional requirement, or a mandatory one
+   that still meets its minimum, is recorded and changes nothing. Recording a downgrade on a task
+   whose review is not settled moves it to `escalated` with a `capability_downgraded` event naming
+   each lowered capability; on an accepted, rejected, or already escalated task the evidence is
+   recorded with a `capability_evidence_recorded` event and the review stays. What was lowered and
+   whether it escalated are stored on the record and re-derived on replay, so a stored value that
+   disagrees fails the ledger closed. Evidence naming another runtime kind than the task's is
+   refused. `probe_at_launch` probes at every launch and sets `replaces_version` when the previous
+   launch of the same runtime kind recorded another version (`State::latest_capability_evidence`
+   finds it); `reevaluate` re-probes mid-run only when an adapter reports a version that differs
+   from the recorded one. `State::apply_capability_evidence` records through the ordinary mutation
+   path under a request id derived from the task and the evidence, so a repeat replays, and then
+   calls the adapter's `terminate` on a running instance when the evidence lowered a dependency.
+   Still to do: the live wiring. Desktop launches do not go through `RuntimeAdapter` yet (rule 5),
+   so nothing probes at a real launch, records the result, or terminates a real instance; that
+   lands with moving `DesktopRuntime::spawn_agent` onto the adapter. No adapter reports a version
+   mid-run yet.
 
 ### Routing and isolation (open direction 4)
 

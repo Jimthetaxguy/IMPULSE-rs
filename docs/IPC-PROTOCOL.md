@@ -55,7 +55,7 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **13** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **14** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
@@ -77,6 +77,15 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v13:** v14 (ADR-0025 rules 7 and 8) adds the `RecordCapabilityEvidence` governed
+mutation, which records a runtime probe's evidence on a task and is operator-class (a non-operator
+connection is refused before the idempotency receipt is read). Governed tasks gain a
+serde-defaulted `capability_evidence` list, omitted while empty, and two event kinds,
+`capability_evidence_recorded` and `capability_downgraded`; the second moves review to `escalated`.
+No request or response variant is added, but an older client fails to parse a task that holds one
+of the new event kinds, as at v8. A ledger holding evidence is written at schema version 3, which an
+older daemon refuses by version.
 
 **Upgrading from v12:** v13 (ADR-0025 rule 16) adds an optional `refusal` object to the `Error`
 response: a typed `code` (`RevisionConflict`, `Unauthorized`, `ProjectMismatch`, `NotFound`, or
@@ -759,6 +768,17 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 ---
 
 ## Changelog
+
+### v14 — Capability evidence
+
+Added 2026-12-22 (ADR-0025 rules 7 and 8):
+
+- `RecordCapabilityEvidence` governed mutation (operator-class, actor `system`) carrying an
+  `impulse_ops::capability_evidence::CapabilityEvidence`.
+- `GovernedTaskRun.capability_evidence` records (serde-defaulted, omitted while empty), each with
+  the evidence, the mandatory requirements it lowered, and whether it escalated the review.
+- Event kinds `capability_evidence_recorded` and `capability_downgraded`.
+- Governed task ledger schema version 3, written only once a ledger holds evidence.
 
 ### v13 — Typed refusals
 

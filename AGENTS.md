@@ -47,7 +47,7 @@ Impulse can set launch conditions, working-directory and project scope, process 
 - **Task** — an assignment plus acceptance and verification criteria. One session may touch more than one task, and a task may span sessions.
 - **Pane** — a cockpit viewport or terminal attachment. A pane is a view, never a security or policy boundary.
 
-Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract and capability negotiation are future ADR work. The common runtime-adapter trait of ADR-0025 rules 4 and 5 exists (`RuntimeAdapter` in `impulse-ops`, `PtyRuntimeAdapter` in `impulse-term`), but desktop launches still drive `TerminalBackend` directly and Ion has no adapter yet. Describe each runtime by the controls that exist for it.
+Live code has registry-driven desktop launch identity, a supervisor-specific `SupervisorPermissionPolicy`, and a narrow coordinator/worker `AgentRole`. The generalized role contract and capability negotiation are future ADR work. The common runtime-adapter trait of ADR-0025 rules 4 and 5 exists (`RuntimeAdapter` in `impulse-ops`, `PtyRuntimeAdapter` in `impulse-term`), but desktop launches still drive `TerminalBackend` directly and Ion has no adapter yet. Capability evidence (ADR-0025 rules 7 and 8, `impulse-ops/src/capability_evidence.rs`) can only lower a registry level; it is recorded on governed tasks through `RecordCapabilityEvidence`, but no live launch probes yet. Describe each runtime by the controls that exist for it.
 
 ---
 

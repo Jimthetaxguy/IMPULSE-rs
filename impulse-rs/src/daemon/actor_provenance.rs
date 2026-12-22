@@ -338,6 +338,11 @@ pub fn authorize_governed_mutation(
         // current worker; a Builder that could issue it would fence out its
         // successor (or reset its own lease), so it is operator-only.
         GovernedTaskMutation::TakeOverWorker { .. } => Some("TakeOverWorker"),
+        // ADR-0025 rules 7 and 8. Evidence is recorded by the launcher that
+        // probed the runtime, never by the runtime itself: a Builder that
+        // could record evidence could escalate its own task, or a sibling's,
+        // at will. Operator-only, like the reservation note.
+        GovernedTaskMutation::RecordCapabilityEvidence { .. } => Some("RecordCapabilityEvidence"),
         GovernedTaskMutation::SubmitClaim { .. }
         | GovernedTaskMutation::RecordVerification { .. }
         | GovernedTaskMutation::RecordSupervisorVerdict { .. } => None,
@@ -745,6 +750,31 @@ mod tests {
             !mutation_authorization_needs_profile(&note),
             "the note is gated regardless of profile, so no ledger lookup is needed"
         );
+    }
+
+    #[test]
+    fn test_authorize_gates_capability_evidence_operator_only() {
+        // ADR-0025 rules 7 and 8: a runtime that could record evidence could
+        // escalate its own task at will, so only the launcher may.
+        let record = GovernedTaskMutation::RecordCapabilityEvidence {
+            actor: system_actor(),
+            evidence: impulse_ops::capability_evidence::CapabilityEvidence::absent(
+                impulse_ops::agent_registry::AgentPlatformId::try_new("codex").unwrap(),
+                impulse_ops::capability_evidence::ProbeOutcome::Unavailable,
+                "2026-12-22T00:00:00Z",
+            ),
+        };
+        for profiled in [true, false] {
+            assert_eq!(
+                authorize_governed_mutation(&record, profiled, ConnectionClass::NonOperator)
+                    .unwrap_err(),
+                ActorProvenanceError::OperatorClassRequired {
+                    request: "RecordCapabilityEvidence"
+                }
+            );
+        }
+        assert!(authorize_governed_mutation(&record, true, ConnectionClass::Operator).is_ok());
+        assert!(!mutation_authorization_needs_profile(&record));
     }
 
     #[test]

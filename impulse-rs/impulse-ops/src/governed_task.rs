@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
+use crate::capability_evidence::{CapabilityDowngrade, CapabilityEvidence};
 use crate::role_assignment::{
     canonical_governed_builder_assignment, AgentRoleAssignment, RoleCompatibility,
 };
@@ -1149,6 +1150,17 @@ pub enum GovernedTaskMutation {
         actor: GovernedActor,
         reason: String,
     },
+    /// Records capability evidence from a runtime probe (ADR-0025 rules 7 and
+    /// 8). Evidence never raises a level. When it lowers a mandatory
+    /// capability the task's role depends on below the role's minimum, and the
+    /// review is not settled, the task moves to `escalated` and the event
+    /// (`CapabilityDowngraded`) names the capability; otherwise nothing but the
+    /// record changes (`CapabilityEvidenceRecorded`). Daemon-only (`System`)
+    /// and operator-class over the socket.
+    RecordCapabilityEvidence {
+        actor: GovernedActor,
+        evidence: CapabilityEvidence,
+    },
 }
 
 /// The fencing generation is presented here, on the request rather than inside
@@ -1306,6 +1318,13 @@ pub enum GovernedTaskEventKind {
     /// one. The generation is derived from the count of these events, so it
     /// cannot drift from history.
     WorkerTakenOver,
+    /// Capability evidence was recorded and lowered nothing the task depends
+    /// on (ADR-0025 rule 7). Changes neither execution nor review state.
+    CapabilityEvidenceRecorded,
+    /// Capability evidence lowered a mandatory capability the task's role
+    /// depends on below its minimum, and review moved to `escalated`
+    /// (ADR-0025 rule 8). The detail names the lowered capability.
+    CapabilityDowngraded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1374,6 +1393,25 @@ impl GovernedPromise {
     }
 }
 
+/// Capability evidence recorded on a governed task (ADR-0025 rules 7 and 8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernedCapabilityEvidence {
+    pub id: GovernedRecordId,
+    pub actor: GovernedActor,
+    pub evidence: CapabilityEvidence,
+    /// Mandatory role requirements the evidence lowered below their minimum.
+    /// Derived from the evidence and the task's recorded role compatibility,
+    /// and re-derived on replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lowered: Vec<CapabilityDowngrade>,
+    /// Whether this record moved review to `escalated`. False when nothing
+    /// was lowered or the review was already settled.
+    #[serde(default)]
+    pub escalated: bool,
+    pub recorded_at: String,
+    pub based_on_revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernedTaskRun {
     pub id: GovernedTaskId,
@@ -1405,6 +1443,10 @@ pub struct GovernedTaskRun {
     pub staged_worktree: Option<StagedWorktree>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub promotions: Vec<GovernedPromotion>,
+    /// Capability evidence from runtime probes, oldest first (ADR-0025 rules
+    /// 7 and 8). Empty, and omitted, on every record written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_evidence: Vec<GovernedCapabilityEvidence>,
     #[serde(default)]
     pub execution_state: GovernedExecutionState,
     /// Why `execution_state` became `RuntimeExited`. `Natural` on every
@@ -1928,6 +1970,7 @@ mod tests {
             initial_subject_revision: None,
             staged_worktree: staged,
             promotions: Vec::new(),
+            capability_evidence: Vec::new(),
             execution_state: GovernedExecutionState::Registered,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,
@@ -2202,6 +2245,85 @@ mod tests {
             let recovered: GovernedTaskMutation =
                 serde_json::from_str(&serde_json::to_string(&mutation).unwrap()).unwrap();
             assert_eq!(recovered, mutation);
+        }
+    }
+
+    #[test]
+    fn test_capability_evidence_round_trips_and_old_records_load_without_it() {
+        use crate::capability_evidence::{
+            CapabilityDowngrade, CapabilityObservation, ObservedLevel, ProbeOutcome,
+        };
+        use crate::role_assignment::{EnforcementStrength, RuntimeCapabilityId};
+
+        // A record written before capability evidence has no such key.
+        let old = run_with(WorldScope::Authoritative, None);
+        let mut json = serde_json::to_value(&old).unwrap();
+        assert!(json.get("capability_evidence").is_none());
+        json.as_object_mut().unwrap().remove("capability_evidence");
+        let loaded: GovernedTaskRun = serde_json::from_value(json).unwrap();
+        assert!(loaded.capability_evidence.is_empty());
+
+        let capability = RuntimeCapabilityId::try_new("workspace.target").unwrap();
+        let record = GovernedCapabilityEvidence {
+            id: GovernedRecordId::try_new("capability-evidence-1").unwrap(),
+            actor: GovernedActor {
+                kind: GovernedActorKind::System,
+                id: "impulse-daemon".to_string(),
+            },
+            evidence: CapabilityEvidence {
+                platform: crate::agent_registry::AgentPlatformId::try_new("codex").unwrap(),
+                instance: None,
+                version: Some("2.0.0".to_string()),
+                probed_at: "2026-12-22T00:00:00Z".to_string(),
+                outcome: ProbeOutcome::Ok,
+                observations: vec![CapabilityObservation {
+                    capability: capability.clone(),
+                    observed: ObservedLevel::Observed(EnforcementStrength::Advisory),
+                }],
+                replaces_version: Some("1.0.0".to_string()),
+            },
+            lowered: vec![CapabilityDowngrade {
+                capability,
+                required: EnforcementStrength::Mediated,
+                recorded: EnforcementStrength::Mediated,
+                effective: EnforcementStrength::Advisory,
+            }],
+            escalated: true,
+            recorded_at: "2026-12-22T00:00:01Z".to_string(),
+            based_on_revision: 0,
+        };
+        let mut run = old;
+        run.capability_evidence.push(record.clone());
+        let json = serde_json::to_value(&run).unwrap();
+        assert_eq!(json["capability_evidence"][0]["escalated"], true);
+        let back: GovernedTaskRun = serde_json::from_value(json).unwrap();
+        assert_eq!(back, run);
+
+        let mutation = GovernedTaskMutation::RecordCapabilityEvidence {
+            actor: record.actor.clone(),
+            evidence: record.evidence.clone(),
+        };
+        let json = serde_json::to_value(&mutation).unwrap();
+        assert_eq!(json["kind"], "record_capability_evidence");
+        assert_eq!(
+            serde_json::from_value::<GovernedTaskMutation>(json).unwrap(),
+            mutation
+        );
+        for (kind, wire) in [
+            (
+                GovernedTaskEventKind::CapabilityEvidenceRecorded,
+                "\"capability_evidence_recorded\"",
+            ),
+            (
+                GovernedTaskEventKind::CapabilityDowngraded,
+                "\"capability_downgraded\"",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<GovernedTaskEventKind>(wire).unwrap(),
+                kind
+            );
         }
     }
 

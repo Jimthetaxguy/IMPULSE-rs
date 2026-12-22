@@ -390,6 +390,7 @@ mod tests {
             initial_subject_revision: Some(oid('a')),
             staged_worktree: None,
             promotions: Vec::new(),
+            capability_evidence: Vec::new(),
             execution_state: GovernedExecutionState::Running,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,

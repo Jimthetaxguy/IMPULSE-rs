@@ -4,18 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
+use impulse_ops::capability_evidence::{lowered_requirements, truncate_to_bytes, ProbeOutcome};
 use impulse_ops::governed_task::{
-    GovernedActor, GovernedActorKind, GovernedExecutionState, GovernedExitKind, GovernedPromotion,
-    GovernedPromotionInput, GovernedPromotionOutcome, GovernedRecordId, GovernedRequestId,
-    GovernedReviewState, GovernedTaskContractError, GovernedTaskEvent, GovernedTaskEventKind,
-    GovernedTaskId, GovernedTaskMutation, GovernedTaskMutationRequest, GovernedTaskRegistration,
-    GovernedTaskRun, GovernedVerification, GovernedVerificationInput, GovernedVerificationOutcome,
-    OperatorAuthentication, OperatorDecision, OperatorDecisionInput, OperatorDecisionKind,
-    PromotionBlockedReason, SharedRepositoryConfigPin, StagedWorktree, StagedWorktreeInput,
-    StagedWorktreeStatus, SupervisorVerdict, SupervisorVerdictInput, SupervisorVerdictKind,
-    WorkerCompletionClaim, WorkerCompletionClaimInput, WorldScope, MAX_GOVERNED_COMMANDS,
-    MAX_GOVERNED_COMMAND_ARGS, MAX_GOVERNED_COMMAND_ARG_BYTES, MAX_GOVERNED_EVENTS,
-    MAX_GOVERNED_RECORDS_PER_KIND, MAX_GOVERNED_REFERENCES, MAX_GOVERNED_REFERENCE_BYTES,
+    GovernedActor, GovernedActorKind, GovernedCapabilityEvidence, GovernedExecutionState,
+    GovernedExitKind, GovernedPromotion, GovernedPromotionInput, GovernedPromotionOutcome,
+    GovernedRecordId, GovernedRequestId, GovernedReviewState, GovernedTaskContractError,
+    GovernedTaskEvent, GovernedTaskEventKind, GovernedTaskId, GovernedTaskMutation,
+    GovernedTaskMutationRequest, GovernedTaskRegistration, GovernedTaskRun, GovernedVerification,
+    GovernedVerificationInput, GovernedVerificationOutcome, OperatorAuthentication,
+    OperatorDecision, OperatorDecisionInput, OperatorDecisionKind, PromotionBlockedReason,
+    SharedRepositoryConfigPin, StagedWorktree, StagedWorktreeInput, StagedWorktreeStatus,
+    SupervisorVerdict, SupervisorVerdictInput, SupervisorVerdictKind, WorkerCompletionClaim,
+    WorkerCompletionClaimInput, WorldScope, MAX_GOVERNED_COMMANDS, MAX_GOVERNED_COMMAND_ARGS,
+    MAX_GOVERNED_COMMAND_ARG_BYTES, MAX_GOVERNED_EVENTS, MAX_GOVERNED_RECORDS_PER_KIND,
+    MAX_GOVERNED_REFERENCES, MAX_GOVERNED_REFERENCE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,9 +42,17 @@ const GOVERNED_TASKS_FILE: &str = "GOVERNED_TASKS.json";
 /// not know version 2 refuses it with "Unsupported governed task ledger schema
 /// version 2" instead of failing on an unknown event kind deep in history.
 const GOVERNED_TASKS_SCHEMA_VERSION: u32 = 2;
+/// Version 3 adds capability evidence (ADR-0025 rules 7 and 8): the
+/// `capability_evidence` records and their `CapabilityEvidenceRecorded` and
+/// `CapabilityDowngraded` events. Like version 2, it is written only when a
+/// ledger holds such a record, so a build that predates it refuses the ledger
+/// by its version instead of failing on an unknown event kind.
+const GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION: u32 = 3;
 /// The pre-fencing schema. Loaded as-is: the migration is purely additive,
 /// because every task in it is at lease generation zero.
 const GOVERNED_TASKS_LEGACY_SCHEMA_VERSION: u32 = 1;
+/// Longest event detail a capability-evidence event writes.
+const MAX_CAPABILITY_EVENT_DETAIL_BYTES: usize = 4 * 1024;
 const MAX_REASON_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -154,28 +164,42 @@ impl GovernedTaskLedger {
             .context("Failed to read governed task ledger")?;
         if !matches!(
             ledger.schema_version,
-            GOVERNED_TASKS_LEGACY_SCHEMA_VERSION | GOVERNED_TASKS_SCHEMA_VERSION
+            GOVERNED_TASKS_LEGACY_SCHEMA_VERSION
+                | GOVERNED_TASKS_SCHEMA_VERSION
+                | GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION
         ) {
             anyhow::bail!(
                 "Unsupported governed task ledger schema version {}",
                 ledger.schema_version
             );
         }
-        if ledger.schema_version < ledger.required_schema_version() {
+        let required = ledger.required_schema_version();
+        if ledger.schema_version < required {
+            let records = if required == GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION {
+                "capability evidence"
+            } else {
+                "worker-lease takeovers"
+            };
             anyhow::bail!(
-                "governed task ledger declares schema version {} but records worker-lease takeovers, which require version {}",
+                "governed task ledger declares schema version {} but records {records}, which require version {required}",
                 ledger.schema_version,
-                GOVERNED_TASKS_SCHEMA_VERSION
             );
         }
         ledger.validate(storage)?;
         Ok(ledger)
     }
 
-    /// The oldest schema version able to represent this ledger: version 2 once
-    /// any task records a worker-lease takeover, version 1 otherwise.
+    /// The oldest schema version able to represent this ledger: version 3 once
+    /// any task records capability evidence, version 2 once any task records
+    /// a worker-lease takeover, version 1 otherwise.
     fn required_schema_version(&self) -> u32 {
-        if self.tasks.values().any(|task| task.lease_generation() > 0) {
+        if self
+            .tasks
+            .values()
+            .any(|task| !task.capability_evidence.is_empty())
+        {
+            GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION
+        } else if self.tasks.values().any(|task| task.lease_generation() > 0) {
             GOVERNED_TASKS_SCHEMA_VERSION
         } else {
             GOVERNED_TASKS_LEGACY_SCHEMA_VERSION
@@ -424,6 +448,7 @@ impl State {
             initial_subject_revision: registration.initial_subject_revision,
             staged_worktree: None,
             promotions: Vec::new(),
+            capability_evidence: Vec::new(),
             execution_state: GovernedExecutionState::Registered,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,
@@ -763,6 +788,10 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
         ("supervisor verdicts", task.supervisor_verdicts.len()),
         ("operator decisions", task.operator_decisions.len()),
         ("governed promotions", task.promotions.len()),
+        (
+            "capability evidence records",
+            task.capability_evidence.len(),
+        ),
     ] {
         if len > MAX_GOVERNED_RECORDS_PER_KIND {
             anyhow::bail!("{label} exceeds its limit of {MAX_GOVERNED_RECORDS_PER_KIND}");
@@ -802,6 +831,7 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
     let mut supervisor_index = 0usize;
     let mut operator_index = 0usize;
     let mut promotion_index = 0usize;
+    let mut evidence_index = 0usize;
     let mut staged_events = 0usize;
     let mut mutation_fingerprints = BTreeMap::new();
     let mut projection = task.clone();
@@ -814,6 +844,7 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
     projection.supervisor_verdicts.clear();
     projection.operator_decisions.clear();
     projection.promotions.clear();
+    projection.capability_evidence.clear();
     projection.staged_worktree = None;
     projection.events.clear();
 
@@ -1112,6 +1143,31 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
                 };
                 (mutation.clone(), mutation)
             }
+            GovernedTaskEventKind::CapabilityEvidenceRecorded
+            | GovernedTaskEventKind::CapabilityDowngraded => {
+                let record = task
+                    .capability_evidence
+                    .get(evidence_index)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "capability evidence event has no corresponding evidence record"
+                        )
+                    })?;
+                validate_record_link(
+                    &record.id,
+                    &record.actor,
+                    record.based_on_revision,
+                    &record.recorded_at,
+                    event,
+                    &mut seen_ids,
+                )?;
+                evidence_index += 1;
+                let mutation = GovernedTaskMutation::RecordCapabilityEvidence {
+                    actor: record.actor.clone(),
+                    evidence: record.evidence.clone(),
+                };
+                (mutation.clone(), mutation)
+            }
         };
         let fingerprint =
             fingerprint_mutation(&task.project_id, &task.id, &fingerprint_input_mutation)
@@ -1197,6 +1253,7 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
         || supervisor_index != task.supervisor_verdicts.len()
         || operator_index != task.operator_decisions.len()
         || promotion_index != task.promotions.len()
+        || evidence_index != task.capability_evidence.len()
         || (task.staged_worktree.is_some() && staged_events == 0)
     {
         anyhow::bail!("governed task contains records without matching lifecycle events");
@@ -1229,6 +1286,24 @@ fn validate_task_history(task: &GovernedTaskRun) -> Result<BTreeMap<u64, String>
             })
     {
         anyhow::bail!("governed task promotions do not match their replayed lifecycle history");
+    }
+    // The evidence is replayed verbatim; what it lowered and whether it
+    // escalated are re-derived and must match what was stored.
+    if projection.capability_evidence.len() != task.capability_evidence.len()
+        || projection
+            .capability_evidence
+            .iter()
+            .zip(task.capability_evidence.iter())
+            .any(|(replayed, stored)| {
+                replayed.evidence != stored.evidence
+                    || replayed.lowered != stored.lowered
+                    || replayed.escalated != stored.escalated
+                    || replayed.recorded_at != stored.recorded_at
+            })
+    {
+        anyhow::bail!(
+            "governed task capability evidence does not match its replayed lifecycle history"
+        );
     }
     Ok(mutation_fingerprints)
 }
@@ -1993,6 +2068,102 @@ fn apply_mutation(
                 GovernedTaskEventKind::OperatorDecisionRecorded,
                 decision.actor,
                 format!("operator decision {id} recorded as {decision_kind:?}"),
+                now,
+            ));
+        }
+        GovernedTaskMutation::RecordCapabilityEvidence { actor, evidence } => {
+            require_capacity(
+                "capability evidence records",
+                task.capability_evidence.len(),
+                MAX_GOVERNED_RECORDS_PER_KIND,
+            )?;
+            require_actor(&actor, GovernedActorKind::System)?;
+            evidence.validate().map_err(|error| {
+                GovernedTaskStateError::Contract(GovernedTaskContractError::InvalidField {
+                    field: "evidence",
+                    message: error.to_string(),
+                })
+            })?;
+            // Evidence about another runtime kind says nothing about this
+            // task's runtime. Live only, like every refusing precondition.
+            if !context.is_replay
+                && task
+                    .role_compatibility
+                    .as_ref()
+                    .is_some_and(|compatibility| compatibility.platform != evidence.platform)
+            {
+                return invalid_transition(
+                    "capability evidence names a runtime kind other than the task's",
+                );
+            }
+            // ADR-0025 rule 8: a downgrade of a capability the role depends
+            // on stops the work. A settled review stays settled; the evidence
+            // is still recorded.
+            let lowered = task
+                .role_compatibility
+                .as_ref()
+                .map(|compatibility| lowered_requirements(compatibility, &evidence))
+                .unwrap_or_default();
+            let settled = matches!(
+                task.review_state,
+                GovernedReviewState::Accepted
+                    | GovernedReviewState::Rejected
+                    | GovernedReviewState::Escalated
+            );
+            let escalated = !lowered.is_empty() && !settled;
+            let id = new_record_id("capability-evidence");
+            let source = match (&evidence.outcome, evidence.version.as_deref()) {
+                (ProbeOutcome::Ok, Some(version)) => {
+                    format!("{} {version}", evidence.platform)
+                }
+                (ProbeOutcome::Ok, None) => evidence.platform.to_string(),
+                (ProbeOutcome::Failed { .. }, _) => {
+                    format!("{} (probe failed, absent)", evidence.platform)
+                }
+                (ProbeOutcome::Unavailable, _) => {
+                    format!("{} (probe unavailable, absent)", evidence.platform)
+                }
+            };
+            let lowered_text = lowered
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let (kind, detail) = if escalated {
+                task.review_state = GovernedReviewState::Escalated;
+                (
+                    GovernedTaskEventKind::CapabilityDowngraded,
+                    format!(
+                        "capability evidence {id} from {source} lowered {lowered_text}; review escalated"
+                    ),
+                )
+            } else if lowered.is_empty() {
+                (
+                    GovernedTaskEventKind::CapabilityEvidenceRecorded,
+                    format!("capability evidence {id} recorded from {source}"),
+                )
+            } else {
+                (
+                    GovernedTaskEventKind::CapabilityEvidenceRecorded,
+                    format!(
+                        "capability evidence {id} from {source} lowered {lowered_text}; review was already settled"
+                    ),
+                )
+            };
+            task.capability_evidence.push(GovernedCapabilityEvidence {
+                id,
+                actor: actor.clone(),
+                evidence,
+                lowered,
+                escalated,
+                recorded_at: now.to_string(),
+                based_on_revision: task.revision,
+            });
+            task.events.push(new_event(
+                event_revision,
+                kind,
+                actor,
+                truncate_to_bytes(&detail, MAX_CAPABILITY_EVENT_DETAIL_BYTES).to_string(),
                 now,
             ));
         }

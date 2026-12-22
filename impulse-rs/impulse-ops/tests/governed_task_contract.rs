@@ -76,6 +76,7 @@ fn task_snapshot_keeps_execution_and_review_state_independent() {
         initial_subject_revision: None,
         staged_worktree: None,
         promotions: vec![],
+        capability_evidence: Vec::new(),
         execution_state: GovernedExecutionState::RuntimeExited,
         exit_kind: Default::default(),
         review_state: GovernedReviewState::AwaitingOperator,

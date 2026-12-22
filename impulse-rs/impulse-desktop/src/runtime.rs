@@ -3374,6 +3374,7 @@ mod tests {
                 initial_subject_revision: registration.initial_subject_revision,
                 staged_worktree: None,
                 promotions: vec![],
+                capability_evidence: Vec::new(),
                 execution_state: GovernedExecutionState::Registered,
                 exit_kind: Default::default(),
                 review_state: GovernedReviewState::AwaitingClaim,

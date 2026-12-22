@@ -14,7 +14,8 @@
 //! [`RuntimeAdapter::status`] is not a seventh primitive: it is the fold of the
 //! instance's events through [`RuntimeStatus::observe`].
 //!
-//! Everything else is an [`OptionalOperation`] that an adapter declares in its
+//! Everything else, including the capability probe of ADR-0025 rule 7
+//! ([`RuntimeAdapter::probe`]), is an [`OptionalOperation`] that an adapter declares in its
 //! descriptor as [`OperationSupport::Native`] or [`OperationSupport::Emulated`].
 //! A declaration can only *lower* what the compatibility preflight reports:
 //! the Rust-owned agent registry stays the only source that can grant a level
@@ -33,6 +34,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_registry::AgentPlatformId;
+use crate::capability_evidence::CapabilityEvidence;
 use crate::role_assignment::EnforcementStrength;
 
 /// Longest accepted [`RuntimeInstanceId`], matching the governed ids.
@@ -138,14 +140,18 @@ pub enum OptionalOperation {
     McpAttachment,
     /// Exchange structured turns instead of terminal bytes.
     StructuredTurns,
+    /// Probe the runtime for capability evidence before a launch (ADR-0025
+    /// rule 7). Evidence can only lower a level, never raise one.
+    Probe,
 }
 
 impl OptionalOperation {
-    pub const ALL: [OptionalOperation; 4] = [
+    pub const ALL: [OptionalOperation; 5] = [
         OptionalOperation::Resume,
         OptionalOperation::HookInstallation,
         OptionalOperation::McpAttachment,
         OptionalOperation::StructuredTurns,
+        OptionalOperation::Probe,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -154,6 +160,7 @@ impl OptionalOperation {
             OptionalOperation::HookInstallation => "hook_installation",
             OptionalOperation::McpAttachment => "mcp_attachment",
             OptionalOperation::StructuredTurns => "structured_turns",
+            OptionalOperation::Probe => "probe",
         }
     }
 }
@@ -547,6 +554,16 @@ pub trait RuntimeAdapter: Send + Sync {
         Err(RuntimeAdapterError::Unsupported(
             OptionalOperation::StructuredTurns,
         ))
+    }
+
+    /// Probe the runtime `spec` would launch, without launching it, and
+    /// return what it shows (ADR-0025 rule 7). The result is evidence, never
+    /// trust: [`crate::capability_evidence::effective_level`] can only lower
+    /// the registry's level with it. Callers go through
+    /// [`crate::capability_evidence::run_probe`], which turns every error into
+    /// absent evidence.
+    fn probe(&self, _spec: &LaunchSpec) -> Result<CapabilityEvidence, RuntimeAdapterError> {
+        Err(RuntimeAdapterError::Unsupported(OptionalOperation::Probe))
     }
 }
 
@@ -949,6 +966,10 @@ mod tests {
             Err(RuntimeAdapterError::Unsupported(
                 OptionalOperation::StructuredTurns
             ))
+        );
+        assert_eq!(
+            adapter.probe(&LaunchSpec::new("x", RuntimeSize { rows: 1, cols: 1 })),
+            Err(RuntimeAdapterError::Unsupported(OptionalOperation::Probe))
         );
     }
 }

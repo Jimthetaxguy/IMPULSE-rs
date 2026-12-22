@@ -87,6 +87,7 @@ fn task(repo: &Path, initial: &str) -> GovernedTaskRun {
         initial_subject_revision: Some(initial.to_string()),
         staged_worktree: None,
         promotions: Vec::new(),
+        capability_evidence: Vec::new(),
         execution_state: GovernedExecutionState::Registered,
         exit_kind: Default::default(),
         review_state: GovernedReviewState::AwaitingClaim,

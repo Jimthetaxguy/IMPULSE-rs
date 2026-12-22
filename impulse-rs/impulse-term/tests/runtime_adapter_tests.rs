@@ -439,3 +439,161 @@ fn unknown_and_released_instances_are_refused() {
     backend.kill().expect("kill the released child");
     assert!(!backend.is_alive());
 }
+
+// ---------------------------------------------------------------------------
+// Version probe (ADR-0025 rule 7). Stub programs only, each bounded.
+
+use impulse_ops::capability_evidence::{lowered_requirements, run_probe, ProbeOutcome};
+use impulse_ops::role_assignment::{
+    AgentRoleId, CapabilityCompatibility, EnforcementStrength, RoleCompatibility,
+    RuntimeCapabilityId,
+};
+use impulse_ops::runtime_adapter::OperationSupport;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn probing(args: &[&str], timeout: Duration) -> PtyRuntimeAdapter {
+    adapter().with_version_probe(args.iter().map(|arg| arg.to_string()).collect(), timeout)
+}
+
+fn now() -> String {
+    "2026-12-22T00:00:00+00:00".to_string()
+}
+
+fn failure_reason(adapter: &PtyRuntimeAdapter, spec: &LaunchSpec) -> String {
+    let evidence = adapter.probe(spec).expect("probe failures are evidence");
+    evidence.validate().unwrap();
+    assert_eq!(evidence.version, None);
+    assert!(evidence.observations.is_empty());
+    match evidence.outcome {
+        ProbeOutcome::Failed { reason } => reason,
+        other => panic!("expected a failed probe, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unconfigured_adapter_declares_no_probe_and_records_unavailable() {
+    let adapter = adapter();
+    assert_eq!(
+        adapter.probe(&sh("echo 1.0")),
+        Err(RuntimeAdapterError::Unsupported(OptionalOperation::Probe))
+    );
+    let evidence = run_probe(&adapter, &sh("echo 1.0"), &now);
+    assert_eq!(evidence.outcome, ProbeOutcome::Unavailable);
+}
+
+#[test]
+fn the_version_probe_reads_the_first_nonblank_line_and_observes_no_levels() {
+    let adapter = probing(
+        &["-c", "printf '\\n  stub-cli 1.2.3 \\nsecond line\\n'"],
+        PROBE_TIMEOUT,
+    );
+    let descriptor = adapter.describe();
+    assert_eq!(
+        descriptor.support_for(OptionalOperation::Probe),
+        Some(OperationSupport::Native)
+    );
+    descriptor.validate().unwrap();
+    let started = Instant::now();
+    let evidence = adapter.probe(&sh("ignored by the probe")).unwrap();
+    assert!(started.elapsed() < PROBE_TIMEOUT);
+    evidence.validate().unwrap();
+    assert_eq!(evidence.outcome, ProbeOutcome::Ok);
+    assert_eq!(evidence.version.as_deref(), Some("stub-cli 1.2.3"));
+    assert!(
+        evidence.observations.is_empty(),
+        "a version probe observes no level"
+    );
+    assert_eq!(evidence.platform.as_str(), "shell");
+
+    // Its evidence lowers nothing and raises nothing.
+    let role = RoleCompatibility {
+        platform: AgentPlatformId::try_new("shell").unwrap(),
+        role: AgentRoleId::try_new("builder").unwrap(),
+        checks: vec![CapabilityCompatibility {
+            capability: RuntimeCapabilityId::try_new("workspace.target").unwrap(),
+            required: EnforcementStrength::Mediated,
+            available: EnforcementStrength::Mediated,
+            mandatory: true,
+        }],
+    };
+    assert!(lowered_requirements(&role, &evidence).is_empty());
+    assert_eq!(
+        evidence.effective_level(
+            &RuntimeCapabilityId::try_new("workspace.target").unwrap(),
+            EnforcementStrength::Advisory
+        ),
+        EnforcementStrength::Advisory
+    );
+}
+
+#[test]
+fn the_version_probe_times_out_within_its_bound_and_lowers_nothing() {
+    let adapter = probing(&["-c", "sleep 30"], Duration::from_millis(300));
+    let started = Instant::now();
+    let reason = failure_reason(&adapter, &sh(""));
+    assert!(reason.contains("timed out"), "{reason}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn the_version_probe_records_nonzero_exits_silence_and_missing_programs_as_failures() {
+    let reason = failure_reason(
+        &probing(&["-c", "echo 9.9; exit 3"], PROBE_TIMEOUT),
+        &sh(""),
+    );
+    assert!(reason.contains("exited with status 3"), "{reason}");
+    let reason = failure_reason(&probing(&["-c", "true"], PROBE_TIMEOUT), &sh(""));
+    assert!(reason.contains("printed no version"), "{reason}");
+    let missing = LaunchSpec::new(
+        "/nonexistent/impulse-probe-stub",
+        RuntimeSize { rows: 24, cols: 80 },
+    );
+    let reason = failure_reason(&probing(&["--version"], PROBE_TIMEOUT), &missing);
+    assert!(reason.contains("could not start"), "{reason}");
+    let mut no_dir = sh("");
+    no_dir.cwd = Some("/nonexistent/impulse-probe-dir".into());
+    let reason = failure_reason(&probing(&["-c", "echo 1"], PROBE_TIMEOUT), &no_dir);
+    assert!(reason.contains("working directory"), "{reason}");
+}
+
+#[test]
+fn the_version_probe_runs_no_shell_and_scrubs_impulse_variables_like_a_launch() {
+    // Arguments reach the program verbatim: nothing expands `$HOME` or `;`.
+    let echo = LaunchSpec::new("/bin/echo", RuntimeSize { rows: 24, cols: 80 });
+    let evidence = probing(&["$HOME;", "`id`"], PROBE_TIMEOUT)
+        .probe(&echo)
+        .unwrap();
+    assert_eq!(evidence.version.as_deref(), Some("$HOME; `id`"));
+
+    std::env::set_var("IMPULSE_PROBE_TEST_INHERITED", "leaked");
+    let mut spec = sh("");
+    spec.env
+        .insert("PROBE_TEST_OVERLAY".to_string(), "overlaid".to_string());
+    let evidence = probing(
+        &[
+            "-c",
+            "echo \"${IMPULSE_PROBE_TEST_INHERITED:-scrubbed}-${PROBE_TEST_OVERLAY:-missing}\"",
+        ],
+        PROBE_TIMEOUT,
+    )
+    .probe(&spec)
+    .unwrap();
+    std::env::remove_var("IMPULSE_PROBE_TEST_INHERITED");
+    assert_eq!(evidence.version.as_deref(), Some("scrubbed-overlaid"));
+
+    // The forbidden key is refused before anything runs.
+    let mut forbidden = sh("");
+    forbidden.env.insert(
+        impulse_ops::runtime_adapter::FORBIDDEN_LAUNCH_ENV_KEY.to_string(),
+        "x".to_string(),
+    );
+    assert!(matches!(
+        probing(&["-c", "echo 1"], PROBE_TIMEOUT).probe(&forbidden),
+        Err(RuntimeAdapterError::InvalidLaunchSpec(_))
+    ));
+}
