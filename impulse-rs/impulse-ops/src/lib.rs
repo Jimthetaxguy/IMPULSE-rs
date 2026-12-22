@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub mod agent_registry;
 /// ADR-0020 promotion/dismissal wire contract (request types only).
 pub mod blackboard_wiring;
+/// ADR-0025 rules 7 and 8: capability evidence and re-evaluation.
+pub mod capability_evidence;
 pub mod governed_task;
 pub mod governed_wiring;
 pub mod memory_candidate;
@@ -40,7 +42,11 @@ pub mod task_listing;
 /// cursor-paged form of `ListGovernedTasks`.
 /// v13 (ADR-0025 rule 16) adds the optional `refusal` object (a typed code
 /// and, for a revision conflict, the current revision) to the `Error` response.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 13;
+/// v14 (ADR-0025 rules 7 and 8) adds the operator-class
+/// `RecordCapabilityEvidence` governed mutation, the `CapabilityEvidenceRecorded`
+/// and `CapabilityDowngraded` event kinds, and the serde-defaulted
+/// `capability_evidence` records on a governed task.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {

@@ -152,6 +152,7 @@ fn provisional_staged_task(registration: &GovernedTaskRegistration) -> Result<Go
         initial_subject_revision: registration.initial_subject_revision.clone(),
         staged_worktree: None,
         promotions: Vec::new(),
+        capability_evidence: Vec::new(),
         execution_state: GovernedExecutionState::Registered,
         exit_kind: Default::default(),
         review_state: GovernedReviewState::AwaitingClaim,
@@ -499,6 +500,12 @@ async fn discard_governed_staged_worktree(
     // Refuse *before* the destructive side effect. The state layer enforces the
     // same rule on the mutation, but by then the checkout would already be
     // gone with nothing recorded.
+    if impulse_ops::governed_wiring::escalated_by_capability_downgrade_while_running(&task) {
+        anyhow::bail!(
+            "a capability downgrade escalated this task while its runtime is still running; \
+             the staged worktree is discarded only after the runtime's exit is recorded"
+        );
+    }
     if !staged_worktree_is_discardable(&task) {
         anyhow::bail!(
             "a staged worktree is discarded only after a rejection, an escalation, a launch \
@@ -3177,6 +3184,7 @@ mod tests {
                 based_on_revision: 1,
             }),
             promotions: Vec::new(),
+            capability_evidence: Vec::new(),
             execution_state: execution,
             exit_kind: Default::default(),
             review_state: review,
@@ -3274,22 +3282,52 @@ mod tests {
             for execution in executions {
                 for pin in &pins {
                     for promotion in &promotions {
-                        let task = base(review, execution, pin.clone(), promotion.clone());
-                        assert_eq!(
-                            staged_worktree_is_discardable(&task),
-                            state_layer_rule(&task),
-                            "the daemon preflight and the state-layer rule disagree for \
-                             review={review:?} execution={execution:?} pin={pin:?} \
-                             promotion={promotion:?}"
-                        );
-                        compared += 1;
+                        // With and without a downgrade-escalation record
+                        // (ADR-0025 rule 8), which keeps a running Builder's
+                        // checkout.
+                        for capability_escalated in [false, true] {
+                            let mut task = base(review, execution, pin.clone(), promotion.clone());
+                            if capability_escalated {
+                                task.capability_evidence.push(
+                                    impulse_ops::governed_task::GovernedCapabilityEvidence {
+                                        id: impulse_ops::governed_task::GovernedRecordId::try_new(
+                                            "capability-evidence-m",
+                                        )
+                                        .unwrap(),
+                                        actor: staged_system_actor(),
+                                        evidence:
+                                            impulse_ops::capability_evidence::CapabilityEvidence::absent(
+                                                impulse_ops::agent_registry::AgentPlatformId::try_new(
+                                                    "codex",
+                                                )
+                                                .unwrap(),
+                                                impulse_ops::capability_evidence::ProbeOutcome::Ok,
+                                                "2026-12-22T00:00:00Z",
+                                            ),
+                                        lowered: Vec::new(),
+                                        escalated: true,
+                                        recorded_at: "2026-12-22T00:00:01Z".to_string(),
+                                        based_on_revision: 2,
+                                    },
+                                );
+                            }
+                            assert_eq!(
+                                staged_worktree_is_discardable(&task),
+                                state_layer_rule(&task),
+                                "the daemon preflight and the state-layer rule disagree for \
+                                 review={review:?} execution={execution:?} pin={pin:?} \
+                                 promotion={promotion:?} \
+                                 capability_escalated={capability_escalated}"
+                            );
+                            compared += 1;
+                        }
                     }
                 }
             }
         }
         assert_eq!(
             compared,
-            reviews.len() * executions.len() * pins.len() * promotions.len()
+            reviews.len() * executions.len() * pins.len() * promotions.len() * 2
         );
         assert!(
             compared >= 200,

@@ -257,6 +257,13 @@ pub fn staged_worktree_is_discardable(task: &GovernedTaskRun) -> bool {
     {
         return true;
     }
+    // ADR-0025 rule 8: a capability downgrade escalates mid-work, while the
+    // Builder may still be writing in the checkout. The escalation is
+    // terminal, but the checkout is kept until the runtime's exit is
+    // recorded. Keep this clause identical to the state layer's copy.
+    if escalated_by_capability_downgrade_while_running(task) {
+        return false;
+    }
     // A worktree whose shared-configuration pin this build cannot compare --
     // absent, or recorded under a superseded digest scheme -- can never be
     // promoted, so discarding it is the only way forward and must always be
@@ -284,6 +291,22 @@ pub fn staged_worktree_is_discardable(task: &GovernedTaskRun) -> bool {
         GovernedReviewState::Accepted => task.latest_promotion().is_some(),
         _ => false,
     }
+}
+
+/// A capability downgrade escalated this task (ADR-0025 rule 8) and its
+/// runtime has not yet been recorded as exited. The downgrade stops the
+/// running instance, but until its exit is recorded the Builder may still be
+/// writing uncommitted work into the staged checkout, so the checkout is not
+/// discardable. Escalations by the loop contract or a supervisor verdict are
+/// not covered: they come after the Builder handed in a claim, and stay
+/// discardable as before.
+pub fn escalated_by_capability_downgrade_while_running(task: &GovernedTaskRun) -> bool {
+    task.execution_state == GovernedExecutionState::Running
+        && task.review_state == GovernedReviewState::Escalated
+        && task
+            .capability_evidence
+            .iter()
+            .any(|record| record.escalated)
 }
 
 /// A runtime still running while its run is in the build loop: review has
@@ -390,6 +413,7 @@ mod tests {
             initial_subject_revision: Some(oid('a')),
             staged_worktree: None,
             promotions: Vec::new(),
+            capability_evidence: Vec::new(),
             execution_state: GovernedExecutionState::Running,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,
@@ -836,6 +860,62 @@ mod tests {
 
         live.execution_state = GovernedExecutionState::RuntimeExited;
         assert!(staged_worktree_is_discardable(&live));
+    }
+
+    /// A downgrade-escalated record, as the ledger writes one (ADR-0025 rule 8).
+    fn with_capability_escalation(mut task: GovernedTaskRun) -> GovernedTaskRun {
+        use crate::capability_evidence::{CapabilityEvidence, ProbeOutcome};
+        task.capability_evidence
+            .push(crate::governed_task::GovernedCapabilityEvidence {
+                id: crate::governed_task::GovernedRecordId::try_new("capability-evidence-1")
+                    .unwrap(),
+                actor: crate::governed_task::GovernedActor {
+                    kind: crate::governed_task::GovernedActorKind::System,
+                    id: "impulse-daemon".to_string(),
+                },
+                evidence: CapabilityEvidence::absent(
+                    crate::agent_registry::AgentPlatformId::try_new("codex").unwrap(),
+                    ProbeOutcome::Ok,
+                    "2026-12-22T00:00:00Z",
+                ),
+                lowered: Vec::new(),
+                escalated: true,
+                recorded_at: "2026-12-22T00:00:01Z".to_string(),
+                based_on_revision: 0,
+            });
+        task.review_state = GovernedReviewState::Escalated;
+        task
+    }
+
+    /// Review of the capability-evidence change: a downgrade escalates while
+    /// the Builder may still be running, and `Escalated` alone made its
+    /// checkout discardable under it.
+    #[test]
+    fn test_a_capability_escalation_keeps_the_checkout_until_the_runtime_exits() {
+        for pin in [pinned(), SharedRepositoryConfigPin::Unknown] {
+            let mut escalated = with_capability_escalation(with_staged(task(), pin.clone()));
+            escalated.execution_state = GovernedExecutionState::Running;
+            assert!(escalated_by_capability_downgrade_while_running(&escalated));
+            assert!(
+                !staged_worktree_is_discardable(&escalated),
+                "a running Builder's checkout must survive its escalation ({pin:?})"
+            );
+
+            escalated.execution_state = GovernedExecutionState::RuntimeExited;
+            assert!(!escalated_by_capability_downgrade_while_running(&escalated));
+            assert!(staged_worktree_is_discardable(&escalated));
+        }
+
+        // An escalation that did not come from capability evidence (the loop
+        // contract, a supervisor verdict) is discardable while running, as
+        // before.
+        let mut loop_tripped = with_staged(task(), pinned());
+        loop_tripped.review_state = GovernedReviewState::Escalated;
+        loop_tripped.execution_state = GovernedExecutionState::Running;
+        assert!(!escalated_by_capability_downgrade_while_running(
+            &loop_tripped
+        ));
+        assert!(staged_worktree_is_discardable(&loop_tripped));
     }
 
     /// ADR-0019 miss: cancelling a run records `RuntimeExited` and leaves

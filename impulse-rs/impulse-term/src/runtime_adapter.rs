@@ -37,8 +37,22 @@
 //! it). A late observer therefore always gets `Started`, the buffered
 //! output, a marker for anything dropped, and `Exited`.
 //!
+//! # Version probe
+//!
+//! An adapter configured with [`PtyRuntimeAdapter::with_version_probe`]
+//! declares [`OptionalOperation::Probe`] and implements it as a generic,
+//! read-only version probe (ADR-0025 rule 7): it runs the launch's program
+//! with the configured arguments (such as `--version`), outside any PTY and
+//! without a shell, with the same `IMPULSE_*` scrub and `env` overlay as a
+//! launch, stdin closed, and a bounded wait. The first nonblank line of its
+//! output is the version. A probe that cannot start, times out, exits nonzero
+//! or prints nothing is recorded as a failed probe, which lowers nothing. Once
+//! the probe exits, its process group is killed, so nothing it started in the
+//! background outlives it or holds its output open. The
+//! probe observes no capability levels, so its evidence can never raise one.
+//!
 //! The desktop runtime still drives `TerminalBackend` directly; moving it onto
-//! this adapter is a later step.
+//! this adapter, and probing at its launches, is a later step.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,10 +61,14 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use impulse_ops::agent_registry::AgentPlatformId;
+use impulse_ops::capability_evidence::{
+    truncate_to_bytes, CapabilityEvidence, ProbeOutcome, MAX_EVIDENCE_VERSION_BYTES,
+    MAX_PROBE_REASON_BYTES,
+};
 use impulse_ops::runtime_adapter::{
-    LaunchSpec, RuntimeAdapter, RuntimeAdapterError, RuntimeDescriptor, RuntimeEvent,
-    RuntimeEventReceiver, RuntimeExit, RuntimeInstanceId, RuntimeSize, RuntimeStatus,
-    RuntimeTermination, RuntimeTransport,
+    DeclaredOperation, LaunchSpec, OperationSupport, OptionalOperation, RuntimeAdapter,
+    RuntimeAdapterError, RuntimeDescriptor, RuntimeEvent, RuntimeEventReceiver, RuntimeExit,
+    RuntimeInstanceId, RuntimeSize, RuntimeStatus, RuntimeTermination, RuntimeTransport,
 };
 use parking_lot::{Condvar, Mutex};
 
@@ -72,12 +90,26 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// is then cut off rather than delaying `Exited` indefinitely.
 pub const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
 
+/// Longest wait [`PtyRuntimeAdapter::with_version_probe`] accepts.
+pub const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most version-probe output read; the rest is discarded unread.
+pub const MAX_PROBE_OUTPUT_BYTES: usize = 4096;
+
 /// Drives external CLIs in pseudoterminals through [`TerminalBackend`].
 pub struct PtyRuntimeAdapter {
     descriptor: RuntimeDescriptor,
     instances: Mutex<HashMap<RuntimeInstanceId, Arc<PtyInstance>>>,
     reap_timeout: Duration,
     event_buffer: usize,
+    version_probe: Option<VersionProbe>,
+}
+
+/// The configured version probe (see the module documentation).
+#[derive(Debug, Clone)]
+struct VersionProbe {
+    args: Vec<String>,
+    timeout: Duration,
 }
 
 struct PtyInstance {
@@ -101,7 +133,31 @@ impl PtyRuntimeAdapter {
             instances: Mutex::new(HashMap::new()),
             reap_timeout: DEFAULT_REAP_TIMEOUT,
             event_buffer: EVENT_BUFFER,
+            version_probe: None,
         }
+    }
+
+    /// Declare [`OptionalOperation::Probe`] and implement it by running the
+    /// launch's program with `args` (for example `["--version"]`), waiting at
+    /// most `timeout` (capped at [`MAX_PROBE_TIMEOUT`]). Arguments containing
+    /// NUL are dropped from the probe's configuration.
+    pub fn with_version_probe(mut self, args: Vec<String>, timeout: Duration) -> Self {
+        let args = args.into_iter().filter(|arg| !arg.contains('\0')).collect();
+        self.version_probe = Some(VersionProbe {
+            args,
+            timeout: timeout.min(MAX_PROBE_TIMEOUT),
+        });
+        if self
+            .descriptor
+            .support_for(OptionalOperation::Probe)
+            .is_none()
+        {
+            self.descriptor.optional_operations.push(DeclaredOperation {
+                operation: OptionalOperation::Probe,
+                support: OperationSupport::Native,
+            });
+        }
+        self
     }
 
     /// Change how many unread events each later launch queues (at least
@@ -286,6 +342,196 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
     /// waits up to [`OUTPUT_DRAIN`] for the end of the child's output.
     fn status(&self, id: &RuntimeInstanceId) -> Result<RuntimeStatus, RuntimeAdapterError> {
         Ok(self.instance(id)?.status.lock().clone())
+    }
+
+    /// The version probe (see the module documentation). Unsupported unless
+    /// configured with [`Self::with_version_probe`].
+    fn probe(&self, spec: &LaunchSpec) -> Result<CapabilityEvidence, RuntimeAdapterError> {
+        let Some(probe) = self.version_probe.as_ref() else {
+            return Err(RuntimeAdapterError::Unsupported(OptionalOperation::Probe));
+        };
+        spec.validate()?;
+        let probed_at = chrono::Utc::now().to_rfc3339();
+        let platform = self.descriptor.platform.clone();
+        Ok(match run_version_probe(spec, probe) {
+            Ok(version) => CapabilityEvidence {
+                version: Some(version),
+                ..CapabilityEvidence::absent(platform, ProbeOutcome::Ok, probed_at)
+            },
+            Err(reason) => CapabilityEvidence::absent(
+                platform,
+                ProbeOutcome::Failed {
+                    reason: truncate_to_bytes(&reason, MAX_PROBE_REASON_BYTES).to_string(),
+                },
+                probed_at,
+            ),
+        })
+    }
+}
+
+/// Run the version probe and return the version, or why there is none.
+fn run_version_probe(spec: &LaunchSpec, probe: &VersionProbe) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&probe.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(cwd) = spec.cwd.as_deref() {
+        if !cwd.is_dir() {
+            return Err(format!(
+                "working directory {} does not exist or is not a directory",
+                cwd.display()
+            ));
+        }
+        command.current_dir(cwd);
+    }
+    // The same environment policy as a launch: no inherited `IMPULSE_*`
+    // variable, then the launch's own overlay.
+    for key in crate::backend::inherited_impulse_env_keys(std::env::vars_os().map(|(key, _)| key)) {
+        command.env_remove(&key);
+    }
+    command.envs(&spec.env);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so a timeout kills anything it started.
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start `{}`: {error}", spec.program))?;
+    let stdout = child.stdout.take();
+    // The reader sends the first nonblank line as soon as it arrives (or
+    // `None` at end of output), so a version is never held back by a process
+    // that keeps the pipe open.
+    let (line_sender, line_receiver) = mpsc::channel::<Option<String>>();
+    let reader = std::thread::Builder::new()
+        .name("pty-version-probe".to_string())
+        .spawn(move || {
+            let Some(stdout) = stdout else {
+                let _ = line_sender.send(None);
+                return;
+            };
+            let mut output = std::io::BufReader::new(stdout.take(MAX_PROBE_OUTPUT_BYTES as u64));
+            let mut version = None;
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match output.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some(found) = version_line(&line) {
+                            version = Some(found);
+                            break;
+                        }
+                    }
+                }
+            }
+            let found = version.is_some();
+            let _ = line_sender.send(version);
+            if found {
+                // Keep reading, within the same cap, until the output closes:
+                // a probe that prints more after its version would otherwise
+                // hit a broken pipe and exit nonzero. The output closes once
+                // the probe exits and its process group is killed below.
+                let _ = std::io::copy(&mut output, &mut std::io::sink());
+            }
+        });
+    if let Err(error) = reader {
+        kill_probe(&mut child);
+        return Err(format!("could not read the probe's output: {error}"));
+    }
+
+    let deadline = Instant::now() + probe.timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                kill_probe(&mut child);
+                return Err(format!("could not wait for the probe: {error}"));
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_probe(&mut child);
+            return Err(format!("timed out after {} ms", probe.timeout.as_millis()));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    };
+    // The probe has exited. Anything it started and left behind in its group
+    // (a background helper holding stdout open, say) is ended now, which also
+    // closes the output so the reader thread finishes.
+    #[cfg(unix)]
+    kill_exited_probe_group(child.id());
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("exited with status {code}"),
+            None => "ended by a signal".to_string(),
+        });
+    }
+    // The line is normally already sent; the drain only covers output still
+    // in flight when the probe exited.
+    let line = line_receiver
+        .recv_timeout(OUTPUT_DRAIN)
+        .ok()
+        .flatten()
+        .ok_or_else(|| "printed no version".to_string())?;
+    Ok(truncate_to_bytes(&line, MAX_EVIDENCE_VERSION_BYTES).to_string())
+}
+
+/// One line of probe output with control characters removed and trimmed, or
+/// `None` when nothing is left.
+fn version_line(line: &[u8]) -> Option<String> {
+    let line = String::from_utf8_lossy(line)
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
+/// Kill a probe that overran or failed, and reap it. Called only before the
+/// probe is reaped, so its pid still names its own process group.
+fn kill_probe(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    kill_probe_group(child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `SIGKILL` the probe's process group, which also ends anything it started.
+#[cfg(unix)]
+fn kill_probe_group(child: &std::process::Child) {
+    signal_probe_group(child.id());
+}
+
+/// `SIGKILL` whatever is left of an exited probe's process group: anything it
+/// started and left running, such as a helper still holding its output open.
+///
+/// The probe itself is already reaped. Its pid still names only its own group
+/// while any member of that group is alive, because POSIX does not hand out a
+/// pid that is in use as a process group id. When nothing is left, the group
+/// is gone and `kill` fails with `ESRCH`, which is ignored.
+#[cfg(unix)]
+fn kill_exited_probe_group(pid: u32) {
+    signal_probe_group(pid);
+}
+
+#[cfg(unix)]
+fn signal_probe_group(pid: u32) {
+    let Some(pgid) = libc::pid_t::try_from(pid).ok().filter(|pgid| *pgid > 1) else {
+        // `kill(0, ..)` and `kill(-1, ..)` would reach this process's own
+        // group or every process the user owns.
+        return;
+    };
+    // SAFETY: `kill` takes plain integers; `-pgid` names the group the probe
+    // leads (it was spawned with `process_group(0)`), and `pgid > 1`.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
     }
 }
 

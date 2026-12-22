@@ -5,6 +5,7 @@
 //! atomically on sync or drop. Sub-modules handle config key validation,
 //! session lifecycle, and storage serialization.
 
+pub mod capability_evidence;
 pub mod config;
 mod config_keys;
 pub mod config_view;
