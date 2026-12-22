@@ -436,7 +436,7 @@ mod tests {
         // v14 (ADR-0025 rules 7 and 8) adds the operator-class
         // RecordCapabilityEvidence mutation, its two event kinds, and the
         // serde-defaulted `capability_evidence` records on a governed task.
-        assert_eq!(PROTOCOL_VERSION, 14);
+        assert_eq!(PROTOCOL_VERSION, 15);
     }
 
     #[test]

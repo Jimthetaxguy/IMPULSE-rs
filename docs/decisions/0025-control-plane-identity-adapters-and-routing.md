@@ -215,7 +215,12 @@ What remains is weaker than it should be in five places:
 9. **One daemon per project.** A daemon is bound to exactly one `ProjectId`, as today, and refuses
    any request or message for another project (ADR-0011: multi-daemon project access stays invalid).
    The cockpit and the TUI reach several projects by connecting to several daemons, one socket each,
-   found through a per-user project registry that maps `ProjectId` to socket path.
+   found through a per-user project registry that maps `ProjectId` to socket path. Limits that
+   span projects, such as total spend or the number of agents running at once, belong to that
+   per-user layer (the registry and the super orchestrator), never to a daemon that serves more
+   than one project. *Settled 2026-12-22:* one daemon per project, after comparing tools that hold
+   per-project state and run project code (Bazel, Nx, Turborepo, language servers) with ones that
+   own one machine-wide resource (Watchman, Docker).
 10. **Messages travel in one typed envelope.** Every agent-to-agent or daemon-to-agent message is a
     `MessageEnvelope { id, project, from, to, kind, body }`, where `from` and `to` are typed ids
     from rule 2 and `kind` is one of `Brief`, `AgentReport` (ADR-0024 rules 3 and 4), or `Notice`.
@@ -242,6 +247,32 @@ What remains is weaker than it should be in five places:
     is resolved by the existing credential providers at launch and handed to the runtime through its
     environment or a broker socket, scoped to the instance. Orchestrator roles (ADR-0024 rule 1) get
     a grant with no file, shell, or network capability.
+
+    *Built so far (rules 12 to 14, first step):* the grant is resolved and recorded; nothing
+    enforces it at launch yet. `impulse-ops::role_grant` holds `RoleGrant` (role, tool
+    capabilities from the daemon's existing `ToolCapabilityId` set, credential reference names,
+    context scopes `project_memory` and `project_blackboard`, verification profile, and whether
+    the project's policy or the default supplied it), the `role_grants` policy section of
+    `.impulse/config.json`, and `resolve_role_grant`. A role the policy does not name gets the
+    daemon's deny-by-default remote set (`file_system_read`, `system_info`), no credentials, and
+    both project stores; a field the policy names replaces that default, and a field set to `null`
+    is refused rather than read as unnamed. The orchestrator role ids `super_orchestrator` and `workspace_orchestrator` are fixed here, and their grant can never
+    hold `file_system_read`, `file_system_write`, `network`, or `python_exec`: a policy that asks
+    for one is refused, and so is a stored grant holding one. A role id that differs from one of
+    them only in case or in `-` for `_` is refused outright. Shell execution is not in
+    `ToolCapabilityId` and so cannot be granted as a tool, but the grant does not yet constrain
+    the runtime itself, and a PTY runtime is a shell. The daemon resolves the grant once, when
+    it registers a task that has a role assignment, under the ledger lock, and records it on the
+    task; a replay returns the grant recorded the first time, and no request changes it, so it is
+    fixed for the run (rule 13). A policy that does not parse refuses the registration instead of
+    falling back to defaults. `RoleGrant::is_within` is the check a delegated grant must pass.
+    The ledger checks each stored grant's shape on load (canonical order by wire name, rule 14, the
+    task's own role and verification profile) and writes schema version 4 once it holds one; a
+    hand edit within those limits still loads, and a task with a role but no grant must read as
+    granting nothing once grants are enforced. The tool-facing config view shows the section with
+    each credential name redacted. Still to build: handing the named credentials
+    to the runtime through the broker (rule 14), enforcing the tool
+    capabilities and context scopes on the runtime's calls, and delegation. Protocol v15.
 
 ### Protocol (open direction 6)
 
@@ -312,9 +343,8 @@ option first.
   UUIDv7 stored in `.impulse/project.json` is the identity, paired with a SHA-256 of the canonical
   root recorded when the project was created, used only to notice a moved or copied folder. (The
   options were a minted UUID alone, or a hash of the canonical root, where a move is a new project.)
-- **Rule 9, one daemon per project or one daemon for all projects.** Per project (recommended: keeps
-  ADR-0011's invariant and today's isolation for free), or a single multiplexing daemon (one
-  process, but isolation becomes code inside it).
+- **Rule 9, one daemon per project or one daemon for all projects.** *Settled:* per project, as
+  rule 9 says.
 - **Rule 3, how a resumed task relates to the old one.** A new linked task (recommended: each task's
   evidence keeps describing one assignment), or a revision of the same task (one id, but evidence
   from two assignments in one record).

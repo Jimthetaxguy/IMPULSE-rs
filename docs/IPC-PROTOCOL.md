@@ -55,7 +55,7 @@ The daemon reports `protocol_version` in `Ping`/`Status` results.
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **14** | Shared ops contract / daemon protocol |
+| `DAEMON_PROTOCOL_VERSION` / `PROTOCOL_VERSION` | **15** | Shared ops contract / daemon protocol |
 
 Current clients do **not** perform a version handshake or preflight-reject a mismatched daemon, and
 the protocol does not negotiate a downgrade. Known variants continue through normal JSON-line
@@ -77,6 +77,18 @@ non-operator connection with a typed error, before the idempotency receipt is re
 revision unchanged. An old client keeps working for every other request. The accepted-run candidate
 derivation version moves to 2 and gains the `daemon_profiled_evidence_authenticated_operator`
 assurance; a `MEMORY_CANDIDATES.json` written at version 1 is pruned and re-derived on load.
+
+**Upgrading from v14:** v15 (ADR-0025 rules 12 to 14) adds an optional `role_grant` to a governed
+task: what its assigned role may use (tool capabilities, credential reference names, readable
+context scopes, verification profile), resolved by the daemon at registration from the role and the
+`role_grants` section of `.impulse/config.json`, and never changed afterwards. No request or
+response variant is added, and an older client ignores the field. A section that does not parse
+refuses the registration of a task with a role, and so does a `config.json` that does not parse at
+all; a task without a role does not read it. A ledger holding a grant is written at schema version
+4, which an older daemon refuses by version. Every governed desktop launch assigns the Builder
+role, so the first such launch on v15 moves the ledger to version 4, and from then on an older
+binary refuses to load it, although nothing enforces the grant yet. There is no rollback:
+downgrading means giving up that ledger.
 
 **Upgrading from v13:** v14 (ADR-0025 rules 7 and 8) adds the `RecordCapabilityEvidence` governed
 mutation, which records a runtime probe's evidence on a task and is operator-class (a non-operator
@@ -770,6 +782,19 @@ the supplied role compatibility from the daemon-owned runtime registry and rejec
 ---
 
 ## Changelog
+
+### v15 — Role grants
+
+Added 2026-12-22 (ADR-0025 rules 12 to 14):
+
+- `GovernedTaskRun.role_grant` (serde-defaulted, omitted when absent): `role`, sorted
+  `tool_capabilities`, `credential_refs` (names only), `context_scopes` (`project_memory`,
+  `project_blackboard`), optional `verification_profile`, and `source` (`default` or
+  `project_policy`).
+- The `role_grants` config section (`{"roles": {"<role>": {...}}}`), read at registration.
+- Orchestrator roles (`super_orchestrator`, `workspace_orchestrator`) can never hold
+  `file_system_read`, `file_system_write`, `network`, or `python_exec`.
+- Governed task ledger schema version 4, written only once a ledger holds a grant.
 
 ### v14 — Capability evidence
 

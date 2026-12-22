@@ -686,15 +686,12 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_schema_moves_to_version_three_only_with_evidence_and_replay_checks_it() {
+    fn the_ledger_schema_needs_version_three_for_evidence_and_replay_checks_it() {
         let (_dir, state) = state();
         let task = register(&state, "task-schema");
         let project = state.governed_project_id();
-        assert_eq!(
-            read_ledger(&state)["schema_version"],
-            1,
-            "no evidence, old schema"
-        );
+        // The task's role grant (ADR-0025 rule 12) already needs version 4.
+        assert_eq!(read_ledger(&state)["schema_version"], 4);
         state
             .record_capability_evidence(
                 &project,
@@ -703,15 +700,28 @@ mod tests {
             )
             .unwrap();
         let ledger = read_ledger(&state);
-        assert_eq!(ledger["schema_version"], 3);
+        assert_eq!(ledger["schema_version"], 4);
         let stored = &ledger["tasks"][task.id.as_str()];
         assert_eq!(stored["review_state"], "escalated");
         assert_eq!(stored["capability_evidence"][0]["escalated"], true);
 
+        // Without the grant, the evidence alone still needs version 3.
         let mut downgraded = ledger.clone();
         downgraded["schema_version"] = serde_json::json!(2);
+        downgraded["tasks"][task.id.as_str()]
+            .as_object_mut()
+            .unwrap()
+            .remove("role_grant");
         let error = reload_error(&state, &downgraded);
         assert!(error.contains("capability evidence"), "{error}");
+        let mut evidence_only = downgraded.clone();
+        evidence_only["schema_version"] = serde_json::json!(3);
+        std::fs::write(
+            ledger_path(&state),
+            serde_json::to_vec(&evidence_only).unwrap(),
+        )
+        .unwrap();
+        State::new(state.storage().base_path().to_path_buf()).unwrap();
 
         // What the evidence lowered is re-derived on load; a stored value that
         // disagrees fails closed.

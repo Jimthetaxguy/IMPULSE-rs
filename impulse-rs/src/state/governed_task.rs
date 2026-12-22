@@ -48,6 +48,11 @@ const GOVERNED_TASKS_SCHEMA_VERSION: u32 = 2;
 /// ledger holds such a record, so a build that predates it refuses the ledger
 /// by its version instead of failing on an unknown event kind.
 const GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION: u32 = 3;
+/// Version 4 adds role grants (ADR-0025 rules 12 to 14): the `role_grant`
+/// resolved at registration. Written only when a ledger holds a grant, so a
+/// build that predates grants refuses the ledger by its version instead of
+/// dropping the grant the next time it writes.
+const GOVERNED_TASKS_ROLE_GRANT_SCHEMA_VERSION: u32 = 4;
 /// The pre-fencing schema. Loaded as-is: the migration is purely additive,
 /// because every task in it is at lease generation zero.
 const GOVERNED_TASKS_LEGACY_SCHEMA_VERSION: u32 = 1;
@@ -167,6 +172,7 @@ impl GovernedTaskLedger {
             GOVERNED_TASKS_LEGACY_SCHEMA_VERSION
                 | GOVERNED_TASKS_SCHEMA_VERSION
                 | GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION
+                | GOVERNED_TASKS_ROLE_GRANT_SCHEMA_VERSION
         ) {
             anyhow::bail!(
                 "Unsupported governed task ledger schema version {}",
@@ -175,7 +181,9 @@ impl GovernedTaskLedger {
         }
         let required = ledger.required_schema_version();
         if ledger.schema_version < required {
-            let records = if required == GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION {
+            let records = if required == GOVERNED_TASKS_ROLE_GRANT_SCHEMA_VERSION {
+                "role grants"
+            } else if required == GOVERNED_TASKS_CAPABILITY_EVIDENCE_SCHEMA_VERSION {
                 "capability evidence"
             } else {
                 "worker-lease takeovers"
@@ -193,7 +201,9 @@ impl GovernedTaskLedger {
     /// any task records capability evidence, version 2 once any task records
     /// a worker-lease takeover, version 1 otherwise.
     fn required_schema_version(&self) -> u32 {
-        if self
+        if self.tasks.values().any(|task| task.role_grant.is_some()) {
+            GOVERNED_TASKS_ROLE_GRANT_SCHEMA_VERSION
+        } else if self
             .tasks
             .values()
             .any(|task| !task.capability_evidence.is_empty())
@@ -225,6 +235,7 @@ impl GovernedTaskLedger {
                     task.id
                 );
             }
+            require_stored_role_grant(task)?;
         }
 
         let mut receipt_index = self
@@ -417,6 +428,16 @@ impl State {
             return Err(GovernedTaskStateError::AlreadyExists(registration.task_id).into());
         }
 
+        // Resolved once, here, and never again for this task (ADR-0025 rules
+        // 12 and 13). A replay above returns the grant recorded the first
+        // time, even if the policy has changed since.
+        let role_grant = match &registration.role_assignment {
+            Some(assignment) => {
+                Some(self.resolve_role_grant(assignment, registration.verification_profile)?)
+            }
+            None => None,
+        };
+
         let now = impulse_ops::now_rfc3339();
         let task_id = registration.task_id;
         let system_actor = GovernedActor {
@@ -449,6 +470,7 @@ impl State {
             staged_worktree: None,
             promotions: Vec::new(),
             capability_evidence: Vec::new(),
+            role_grant,
             execution_state: GovernedExecutionState::Registered,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,
@@ -1475,6 +1497,60 @@ fn require_idempotent_fingerprint(
         .into());
     }
     Ok(())
+}
+
+/// A stored grant must have a shape the daemon could write: canonical, within
+/// rule 14, for the task's own role and verification profile, and present only
+/// with a role assignment. A hand edit that stays within those limits still
+/// loads; and a task with a role but no grant is either legacy or edited, so
+/// enforcement must read it as granting nothing.
+fn require_stored_role_grant(task: &GovernedTaskRun) -> Result<()> {
+    let Some(grant) = &task.role_grant else {
+        return Ok(());
+    };
+    let Some(assignment) = &task.role_assignment else {
+        anyhow::bail!(
+            "governed task `{}` records a role grant without a role assignment",
+            task.id
+        );
+    };
+    if grant.role != assignment.role {
+        anyhow::bail!(
+            "governed task `{}` records a role grant for `{}`, but its role is `{}`",
+            task.id,
+            grant.role,
+            assignment.role
+        );
+    }
+    if grant.verification_profile != task.verification_profile {
+        anyhow::bail!(
+            "governed task `{}` records a role grant whose verification profile differs from the task's",
+            task.id
+        );
+    }
+    grant
+        .validate()
+        .with_context(|| format!("Invalid role grant on governed task `{}`", task.id))
+}
+
+impl State {
+    /// The grant for one role assignment under the project's current
+    /// `role_grants` policy. A policy that doesn't parse refuses the
+    /// registration rather than falling back to defaults, so a typo can't
+    /// quietly change what a role may use.
+    pub(crate) fn resolve_role_grant(
+        &self,
+        assignment: &impulse_ops::role_assignment::AgentRoleAssignment,
+        verification_profile: Option<impulse_ops::governed_task::GovernedVerificationProfile>,
+    ) -> Result<impulse_ops::role_grant::RoleGrant> {
+        let config = self
+            .current_config()
+            .context("Failed to read the role grant policy")?;
+        let policy = impulse_ops::role_grant::RoleGrantPolicy::from_section(&config.role_grants)
+            .context("Failed to read the `role_grants` section of config.json")?;
+        impulse_ops::role_grant::resolve_role_grant(assignment, verification_profile, &policy)
+            .with_context(|| format!("Failed to resolve the grant for role `{}`", assignment.role))
+    }
 }
 
 fn require_receipt_revision(

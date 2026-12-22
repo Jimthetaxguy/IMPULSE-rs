@@ -192,6 +192,7 @@ impl GovernedTaskGateway for TestGovernedGateway {
             staged_worktree: None,
             promotions: vec![],
             capability_evidence: Vec::new(),
+            role_grant: None,
             execution_state: GovernedExecutionState::Registered,
             exit_kind: Default::default(),
             review_state: GovernedReviewState::AwaitingClaim,

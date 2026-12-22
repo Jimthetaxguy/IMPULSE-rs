@@ -233,6 +233,12 @@ pub struct Config {
     /// saving another key writes the section back exactly as it was.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub blackboard: serde_json::Value,
+    /// Per-role grant policy (ADR-0025 rule 12), kept as raw JSON for the
+    /// same reason as `blackboard`: parsed only when a governed task is
+    /// registered (`RoleGrantPolicy::from_section`), so a typo refuses that
+    /// registration instead of stopping the daemon from loading.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub role_grants: serde_json::Value,
 }
 
 // ── Default impl ──────────────────────────────────────────────────────────
@@ -335,6 +341,7 @@ impl Default for Config {
             guardrails: crate::guardrail::GuardConfig::default(),
             model_endpoints: serde_json::Value::Null,
             blackboard: serde_json::Value::Null,
+            role_grants: serde_json::Value::Null,
         }
     }
 }

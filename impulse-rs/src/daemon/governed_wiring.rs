@@ -153,6 +153,7 @@ fn provisional_staged_task(registration: &GovernedTaskRegistration) -> Result<Go
         staged_worktree: None,
         promotions: Vec::new(),
         capability_evidence: Vec::new(),
+        role_grant: None,
         execution_state: GovernedExecutionState::Registered,
         exit_kind: Default::default(),
         review_state: GovernedReviewState::AwaitingClaim,
@@ -234,6 +235,14 @@ pub(crate) fn register_governed_task(
         return state
             .register_governed_task(registration)
             .context("failed to replay a recorded staged governed registration");
+    }
+
+    // Resolve the grant before the checkout exists, so a policy that doesn't
+    // parse is refused without a `git worktree add` and its rollback. The
+    // registration below resolves it again under the ledger lock and records
+    // that one.
+    if let Some(assignment) = &registration.role_assignment {
+        state.resolve_role_grant(assignment, registration.verification_profile)?;
     }
 
     let provisional = provisional_staged_task(&registration)?;
@@ -3185,6 +3194,7 @@ mod tests {
             }),
             promotions: Vec::new(),
             capability_evidence: Vec::new(),
+            role_grant: None,
             execution_state: execution,
             exit_kind: Default::default(),
             review_state: review,

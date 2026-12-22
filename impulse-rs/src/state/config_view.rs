@@ -11,6 +11,9 @@
 //!   a typo or an extra nested field would pass through. Each is parsed into
 //!   its own type and served as that type writes it; a section that doesn't
 //!   parse is left out.
+//! - `role_grants` is raw JSON too. It is shown only when it parses as a
+//!   policy, which refuses unknown fields, and each credential reference name
+//!   is shown as `[redacted]`, since a token pasted there would fit.
 //! - `conflict_webhook_url` usually carries its secret in the URL itself
 //!   (a Slack or Discord webhook), so only whether it is set is shown.
 //! - `external_mcp_servers` are command lines, which can carry a token as an
@@ -65,6 +68,12 @@ pub fn shareable_config(raw: &str) -> Option<Map<String, Value>> {
                 Some(section) => section,
                 None => continue,
             },
+            // Parsing refuses any field it doesn't know, so what passes holds
+            // no stray value; the credential names are shown only as a count.
+            "role_grants" => match impulse_ops::role_grant::RoleGrantPolicy::from_section(&value) {
+                Ok(_) => redact_credential_refs(value),
+                Err(_) => continue,
+            },
             "conflict_webhook_url" => match typed {
                 Value::Null => Value::Null,
                 _ => Value::String(REDACTED.to_string()),
@@ -84,6 +93,23 @@ pub fn shareable_config(raw: &str) -> Option<Map<String, Value>> {
         shown.insert(key, without_url_credentials(value));
     }
     Some(shown)
+}
+
+/// A `role_grants` section with each credential reference name replaced by
+/// [`REDACTED`]. The names are meant to be provider keys, but a token pasted
+/// there by mistake fits the same characters, so only how many there are is
+/// shown.
+fn redact_credential_refs(mut section: Value) -> Value {
+    if let Some(roles) = section.get_mut("roles").and_then(Value::as_object_mut) {
+        for entry in roles.values_mut() {
+            if let Some(Value::Array(references)) = entry.get_mut("credential_refs") {
+                for reference in references.iter_mut() {
+                    *reference = Value::String(REDACTED.to_string());
+                }
+            }
+        }
+    }
+    section
 }
 
 /// A scalar, or a list holding only scalars.
@@ -203,6 +229,28 @@ mod tests {
     fn a_valid_blackboard_section_is_served() {
         let view = shown(json!({ "blackboard": { "spill_threshold_bytes": 8192 } }));
         assert_eq!(view["blackboard"]["spill_threshold_bytes"], 8192);
+    }
+
+    #[test]
+    fn role_grants_are_served_only_when_they_parse_as_a_policy() {
+        let policy = json!({ "roles": { "builder": {
+            "tool_capabilities": ["filesystem_read"],
+            "credential_refs": ["ghp_looks_like_a_token", "github-token"]
+        } } });
+        let view = shown(json!({ "role_grants": policy }));
+        assert_eq!(
+            view["role_grants"],
+            json!({ "roles": { "builder": {
+                "tool_capabilities": ["filesystem_read"],
+                "credential_refs": [REDACTED, REDACTED]
+            } } })
+        );
+        assert!(!view.to_string().contains("ghp_"));
+        let view = shown(json!({
+            "log_level": "info",
+            "role_grants": { "roles": { "builder": { "token": "nested-secret" } } },
+        }));
+        assert_eq!(view, json!({ "log_level": "info" }));
     }
 
     #[test]

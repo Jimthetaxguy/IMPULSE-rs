@@ -20,6 +20,7 @@ pub mod project_identity;
 /// ADR-0025 rule 16: typed refusals on the `Error` response.
 pub mod refusal;
 pub mod role_assignment;
+pub mod role_grant;
 /// ADR-0025 rules 4 and 5: the `RuntimeAdapter` contract.
 pub mod runtime_adapter;
 pub mod task_listing;
@@ -46,7 +47,9 @@ pub mod task_listing;
 /// `RecordCapabilityEvidence` governed mutation, the `CapabilityEvidenceRecorded`
 /// and `CapabilityDowngraded` event kinds, and the serde-defaulted
 /// `capability_evidence` records on a governed task.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 14;
+/// v15 (ADR-0025 rules 12 to 14) adds the serde-defaulted `role_grant` the
+/// daemon resolves and records when it registers a task with a role.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 15;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpsError {
