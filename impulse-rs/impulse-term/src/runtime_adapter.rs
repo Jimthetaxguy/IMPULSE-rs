@@ -13,14 +13,36 @@
 //! - a status that is the fold of that stream, kept whether or not anyone
 //!   observes it;
 //! - termination in two steps: `SIGTERM` to the child's process group, then
-//!   `SIGKILL` once the grace period passes, confirmed by reaping.
+//!   `SIGKILL` once the grace period passes, confirmed by reaping. Only that
+//!   group is signalled: a process the child moved to another group or
+//!   session (a daemon) is left running.
+//!
+//! # Buffering and backpressure
+//!
+//! Each instance queues up to [`EVENT_BUFFER`] events for its observer. The
+//! PTY reader never waits on that queue while nobody has taken the stream: it
+//! would stop draining the terminal, the child would stall on its next write,
+//! and an instance nobody watches could never finish. Until `observe` is
+//! called, output that does not fit is discarded and counted, and the count
+//! is queued in its place as one `OutputDropped` event as soon as there is
+//! room again (or just before `Exited`). Once the stream is taken, the reader
+//! waits for room instead, so an observer that keeps reading sees every byte,
+//! and a stalled observer stalls the child as a stalled terminal would.
+//!
+//! `Exited` is never dropped. The exit watcher folds it into the status
+//! first, so `status` reads `Exited` even while the queue is full, and then
+//! queues it without holding any lock the reader or `status` needs. If the
+//! queue is full it waits for room, which comes when an observer reads, or
+//! gives up when the stream is dropped (`release`, or the observer dropping
+//! it). A late observer therefore always gets `Started`, the buffered
+//! output, a marker for anything dropped, and `Exited`.
 //!
 //! The desktop runtime still drives `TerminalBackend` directly; moving it onto
 //! this adapter is a later step.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,26 +56,28 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::backend::TerminalBackend;
 
-/// Unread events an instance buffers. Past this, the reader blocks, and so
-/// does the child's output, as with any terminal nobody reads.
+/// Unread events an instance queues. Past this, output is dropped and counted
+/// while the stream is unobserved, and waits for room once it is observed
+/// (see the module documentation).
 pub const EVENT_BUFFER: usize = 1024;
 
 /// How long `terminate` waits for the reap after the forced kill.
 pub const DEFAULT_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often exit is polled.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long `Exited` waits for the end of output after the child is reaped.
 /// A process the child left running can hold the terminal open; its output
 /// is then cut off rather than delaying `Exited` indefinitely.
-const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
+pub const OUTPUT_DRAIN: Duration = Duration::from_millis(500);
 
 /// Drives external CLIs in pseudoterminals through [`TerminalBackend`].
 pub struct PtyRuntimeAdapter {
     descriptor: RuntimeDescriptor,
     instances: Mutex<HashMap<RuntimeInstanceId, Arc<PtyInstance>>>,
     reap_timeout: Duration,
+    event_buffer: usize,
 }
 
 struct PtyInstance {
@@ -63,6 +87,8 @@ struct PtyInstance {
     /// when the reader and the exit watcher are done, not when the instance
     /// is released.
     status: Arc<Mutex<RuntimeStatus>>,
+    /// Set once the stream is taken; from then on output waits for room.
+    observed: Arc<AtomicBool>,
 }
 
 impl PtyRuntimeAdapter {
@@ -74,7 +100,16 @@ impl PtyRuntimeAdapter {
             descriptor: RuntimeDescriptor::new(platform, RuntimeTransport::Pty),
             instances: Mutex::new(HashMap::new()),
             reap_timeout: DEFAULT_REAP_TIMEOUT,
+            event_buffer: EVENT_BUFFER,
         }
+    }
+
+    /// Change how many unread events each later launch queues (at least
+    /// one, which `Started` always fills first). The default is
+    /// [`EVENT_BUFFER`].
+    pub fn with_event_buffer(mut self, events: usize) -> Self {
+        self.event_buffer = events.max(1);
+        self
     }
 
     /// Change how long `terminate` waits for the reap after the forced kill.
@@ -114,7 +149,7 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
 
     fn launch(&self, spec: LaunchSpec) -> Result<RuntimeInstanceId, RuntimeAdapterError> {
         spec.validate()?;
-        let (sender, receiver) = mpsc::sync_channel(EVENT_BUFFER);
+        let (sender, receiver) = mpsc::sync_channel(self.event_buffer);
         let publisher = EventPublisher::new(sender);
         // Output can arrive before `spawn_with_callbacks` returns, while the
         // pid for `Started` is not known yet. The gate holds it back so that
@@ -177,6 +212,7 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
             }
         }
         let status = Arc::clone(&publisher.status);
+        let observed = Arc::clone(&publisher.observed);
         drop(publisher);
         self.instances.lock().insert(
             id.clone(),
@@ -184,6 +220,7 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
                 backend,
                 events: Mutex::new(Some(receiver)),
                 status,
+                observed,
             }),
         );
         Ok(id)
@@ -221,13 +258,20 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
     }
 
     fn observe(&self, id: &RuntimeInstanceId) -> Result<RuntimeEventReceiver, RuntimeAdapterError> {
-        self.instance(id)?
+        let instance = self.instance(id)?;
+        let receiver = instance
             .events
             .lock()
             .take()
-            .ok_or_else(|| RuntimeAdapterError::AlreadyObserved(id.clone()))
+            .ok_or_else(|| RuntimeAdapterError::AlreadyObserved(id.clone()))?;
+        instance.observed.store(true, Ordering::Release);
+        Ok(receiver)
     }
 
+    /// Signals only the child's process group (see the module
+    /// documentation). Returns once the child is reaped; the `Exited` event,
+    /// and so `status`, follows within [`POLL_INTERVAL`] plus at most
+    /// [`OUTPUT_DRAIN`] while the rest of its output is read.
     fn terminate(
         &self,
         id: &RuntimeInstanceId,
@@ -237,6 +281,9 @@ impl RuntimeAdapter for PtyRuntimeAdapter {
         terminate_backend(id, &instance.backend, grace, self.reap_timeout)
     }
 
+    /// May still read `Running` for a short time after `terminate` returns:
+    /// the exit watcher polls for the reap every [`POLL_INTERVAL`] and then
+    /// waits up to [`OUTPUT_DRAIN`] for the end of the child's output.
     fn status(&self, id: &RuntimeInstanceId) -> Result<RuntimeStatus, RuntimeAdapterError> {
         Ok(self.instance(id)?.status.lock().clone())
     }
@@ -351,7 +398,7 @@ fn publish_exit(
         }
         if let Some((status, reaped_at)) = &reaped {
             if output_ended || reaped_at.elapsed() >= OUTPUT_DRAIN {
-                publisher.publish(RuntimeEvent::Exited(runtime_exit(status)));
+                publisher.finish(runtime_exit(status));
                 return;
             }
         }
@@ -378,10 +425,61 @@ fn runtime_exit(status: &portable_pty::ExitStatus) -> RuntimeExit {
 struct EventPublisher {
     sender: SyncSender<RuntimeEvent>,
     status: Arc<Mutex<RuntimeStatus>>,
-    /// Serializes the exited check with the send, so no event is queued after
-    /// `Exited`. Status reads never take it, so a full buffer cannot stall
-    /// them.
-    order: Arc<Mutex<()>>,
+    /// Whether the stream has been taken; until then nothing waits for room.
+    observed: Arc<AtomicBool>,
+    /// Serializes the exited check with queueing, so no event is queued after
+    /// `Exited`, and holds the output dropped since the last queued event.
+    /// Status reads never take it, and nothing holds it while waiting for
+    /// room before the stream is observed.
+    queue: Arc<Mutex<DroppedOutput>>,
+}
+
+/// Output discarded because the queue was full and the stream unobserved.
+#[derive(Default)]
+struct DroppedOutput {
+    chunks: u64,
+    bytes: u64,
+}
+
+impl DroppedOutput {
+    fn count(&mut self, event: &RuntimeEvent) {
+        match event {
+            RuntimeEvent::Output { bytes } => {
+                self.chunks += 1;
+                self.bytes += bytes.len() as u64;
+            }
+            RuntimeEvent::OutputDropped { chunks, bytes } => {
+                self.chunks += chunks;
+                self.bytes += bytes;
+            }
+            // Only `Started` and output go through `publish`, and `Started`
+            // is queued first, into an empty queue of at least one slot.
+            RuntimeEvent::Started { .. } | RuntimeEvent::Exited(_) => {
+                debug_assert!(false, "only output is ever dropped: {event:?}")
+            }
+        }
+    }
+
+    /// The marker for everything dropped so far, resetting the count.
+    fn take_marker(&mut self) -> Option<RuntimeEvent> {
+        if self.chunks == 0 {
+            return None;
+        }
+        let marker = RuntimeEvent::OutputDropped {
+            chunks: self.chunks,
+            bytes: self.bytes,
+        };
+        *self = Self::default();
+        Some(marker)
+    }
+}
+
+enum Queued {
+    Yes,
+    Full(RuntimeEvent),
+    /// The stream was dropped (released instance, or an observer that
+    /// stopped); the event is discarded.
+    Gone,
 }
 
 impl EventPublisher {
@@ -389,12 +487,15 @@ impl EventPublisher {
         Self {
             sender,
             status: Arc::new(Mutex::new(RuntimeStatus::default())),
-            order: Arc::new(Mutex::new(())),
+            observed: Arc::new(AtomicBool::new(false)),
+            queue: Arc::new(Mutex::new(DroppedOutput::default())),
         }
     }
 
+    /// Queue `Started` or an output chunk, dropping and counting output that
+    /// does not fit while the stream is unobserved.
     fn publish(&self, event: RuntimeEvent) {
-        let _order = self.order.lock();
+        let mut dropped = self.queue.lock();
         {
             let mut status = self.status.lock();
             if status.is_exited() {
@@ -402,8 +503,59 @@ impl EventPublisher {
             }
             status.observe(&event);
         }
-        // A dropped receiver (released instance) just discards the event.
-        let _ = self.sender.send(event);
+        if let Some(marker) = dropped.take_marker() {
+            match self.queue_event(marker) {
+                Queued::Yes => {}
+                Queued::Full(marker) => {
+                    dropped.count(&marker);
+                    dropped.count(&event);
+                    return;
+                }
+                Queued::Gone => return,
+            }
+        }
+        if let Queued::Full(event) = self.queue_event(event) {
+            dropped.count(&event);
+        }
+    }
+
+    /// Queue `Exited`. It is folded into the status before anything else, so
+    /// `status` is right even when the queue is full; from then on every
+    /// `publish` returns at once. The event itself (after the marker for any
+    /// dropped output) is queued with no lock held, waiting for room until
+    /// an observer reads or the stream is dropped.
+    fn finish(&self, exit: RuntimeExit) {
+        let exited = RuntimeEvent::Exited(exit);
+        {
+            let mut status = self.status.lock();
+            if status.is_exited() {
+                return;
+            }
+            status.observe(&exited);
+        }
+        // Wait out a `publish` already past its exited check, then take what
+        // it left; no later `publish` queues or drops anything.
+        let marker = self.queue.lock().take_marker();
+        if let Some(marker) = marker {
+            if self.sender.send(marker).is_err() {
+                return;
+            }
+        }
+        let _ = self.sender.send(exited);
+    }
+
+    fn queue_event(&self, event: RuntimeEvent) -> Queued {
+        if self.observed.load(Ordering::Acquire) {
+            return match self.sender.send(event) {
+                Ok(()) => Queued::Yes,
+                Err(_) => Queued::Gone,
+            };
+        }
+        match self.sender.try_send(event) {
+            Ok(()) => Queued::Yes,
+            Err(TrySendError::Full(event)) => Queued::Full(event),
+            Err(TrySendError::Disconnected(_)) => Queued::Gone,
+        }
     }
 }
 

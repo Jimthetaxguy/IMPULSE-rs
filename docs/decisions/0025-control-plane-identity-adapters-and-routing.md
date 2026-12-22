@@ -142,7 +142,10 @@ What remains is weaker than it should be in five places:
    `TerminalBackend` (same environment scrub, working-directory check, and size clamp) and adds an
    ordered event stream (`Started` with the pid, output, `Exited` with code or signal) and
    termination that sends `SIGTERM` to the child's process group and `SIGKILL` after the grace
-   period. It declares no optional operations. Still to do: moving `DesktopRuntime::spawn_agent`
+   period. Until the stream is observed, output that overflows its buffer is dropped and reported
+   as an `OutputDropped` count, so an unwatched runtime never stalls on its output; once observed,
+   output waits for room and nothing is lost. `Started` and `Exited` are always delivered. It
+   declares no optional operations. Still to do: moving `DesktopRuntime::spawn_agent`
    onto the adapter, and the Ion adapter, which needs an in-process driver for the `ion_repl` loop
    (the cockpit launches Ion today as the `ion` binary in a PTY, and `impulse-ion` is the separate
    one-shot verification harness, not this runtime).

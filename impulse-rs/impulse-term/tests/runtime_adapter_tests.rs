@@ -82,6 +82,50 @@ impl Observed {
         }
     }
 
+    /// Output bytes delivered, and the chunks and bytes reported dropped.
+    fn output_accounting(&self) -> (u64, u64, u64) {
+        let mut delivered = 0;
+        let (mut dropped_chunks, mut dropped_bytes) = (0, 0);
+        for event in &self.events {
+            match event {
+                RuntimeEvent::Output { bytes } => delivered += bytes.len() as u64,
+                RuntimeEvent::OutputDropped { chunks, bytes } => {
+                    assert!(*chunks > 0 && *bytes > 0, "empty marker {event:?}");
+                    dropped_chunks += chunks;
+                    dropped_bytes += bytes;
+                }
+                _ => {}
+            }
+        }
+        (delivered, dropped_chunks, dropped_bytes)
+    }
+
+    /// `Started` first, `Exited` last, and only output in between.
+    fn assert_shape(&self) {
+        assert!(
+            matches!(self.events.first(), Some(RuntimeEvent::Started { .. })),
+            "the first event must be Started, got {:?}",
+            self.events.first()
+        );
+        assert!(matches!(self.events.last(), Some(RuntimeEvent::Exited(_))));
+        let middle = &self.events[1..self.events.len() - 1];
+        assert!(
+            middle.iter().all(|event| matches!(
+                event,
+                RuntimeEvent::Output { .. } | RuntimeEvent::OutputDropped { .. }
+            )),
+            "only output between Started and Exited"
+        );
+        // Markers are coalesced: two never follow each other.
+        assert!(!middle.windows(2).any(|pair| matches!(
+            pair,
+            [
+                RuntimeEvent::OutputDropped { .. },
+                RuntimeEvent::OutputDropped { .. }
+            ]
+        )));
+    }
+
     /// The stream ends after `Exited`: nothing else arrives.
     fn assert_ends(&self) {
         match self.receiver.recv_timeout(WAIT) {
@@ -234,10 +278,116 @@ fn status_is_kept_without_an_observer() {
     // The stream was buffered all along and can still be taken.
     let mut seen = Observed::new(adapter.observe(&id).unwrap());
     seen.until_exited();
+    seen.assert_shape();
+    assert_eq!(seen.output_accounting().1, 0, "nothing was dropped");
+}
+
+/// Wait until `status` reads `Exited`.
+fn until_status_exited(adapter: &PtyRuntimeAdapter, id: &RuntimeInstanceId) -> RuntimeExit {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let RuntimeStatus::Exited(exit) = adapter.status(id).unwrap() {
+            return exit;
+        }
+        assert!(Instant::now() < deadline, "no exit within {WAIT:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// About 60 KiB in 2000 separate writes: far more than a four-event queue
+/// holds, however the reads split it (a read takes at most 4 KiB).
+const FLOOD: &str = r#"i=0
+while [ "$i" -lt 2000 ]; do
+  echo "flood line $i ........................"
+  i=$((i + 1))
+done
+echo flood-done"#;
+
+#[test]
+fn an_unobserved_instance_that_floods_its_output_still_exits_and_a_late_observer_sees_the_loss() {
+    let adapter = adapter().with_event_buffer(4);
+    let id = adapter.launch(sh(FLOOD)).expect("launch sh");
+    // Nobody reads. The child must still be able to finish.
+    let exit = until_status_exited(&adapter, &id);
+    assert_eq!(
+        exit,
+        RuntimeExit {
+            code: Some(0),
+            signal: None
+        }
+    );
+    assert_eq!(
+        adapter.terminate(&id, Duration::from_secs(1)).unwrap(),
+        RuntimeTermination::AlreadyExited
+    );
+
+    let mut seen = Observed::new(adapter.observe(&id).unwrap());
+    assert_eq!(seen.until_exited(), exit);
+    seen.assert_ends();
+    seen.assert_shape();
+    let (delivered, dropped_chunks, dropped_bytes) = seen.output_accounting();
+    assert!(
+        dropped_chunks > 0,
+        "a four-event queue cannot hold the flood"
+    );
+    // Every byte the terminal read was either delivered or counted.
+    let read = adapter.backend(&id).unwrap().output_bytes();
+    assert_eq!(delivered + dropped_bytes, read);
+    assert!(read > 50_000, "{read}");
+}
+
+#[test]
+fn an_unobserved_instance_flooding_forever_can_be_terminated_and_reports_exited() {
+    let adapter = adapter().with_event_buffer(4);
+    let id = adapter
+        .launch(sh("while :; do echo spam spam spam spam; done"))
+        .expect("launch sh");
+    // Let it overflow the queue well before terminating.
+    let backend = adapter.backend(&id).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while backend.output_bytes() < 100_000 {
+        assert!(Instant::now() < deadline, "the unobserved child stalled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(matches!(
-        seen.events.first(),
-        Some(RuntimeEvent::Started { .. })
+        adapter.status(&id).unwrap(),
+        RuntimeStatus::Running { .. }
     ));
+
+    assert_eq!(
+        adapter.terminate(&id, WAIT).expect("terminate"),
+        RuntimeTermination::Graceful
+    );
+    let exit = until_status_exited(&adapter, &id);
+    assert_eq!(exit.code, None);
+    assert!(exit.signal.is_some(), "{exit:?}");
+
+    let mut seen = Observed::new(adapter.observe(&id).unwrap());
+    assert_eq!(seen.until_exited(), exit);
+    seen.assert_ends();
+    seen.assert_shape();
+    assert!(seen.output_accounting().1 > 0, "a marker reports the loss");
+}
+
+#[test]
+fn an_observed_instance_loses_no_output_even_with_a_tiny_queue() {
+    let adapter = adapter().with_event_buffer(4);
+    // The flood waits for a line, so it starts only once the stream is taken.
+    let id = adapter
+        .launch(sh(&format!("read -r _\n{FLOOD}")))
+        .expect("launch sh");
+    let mut seen = Observed::new(adapter.observe(&id).unwrap());
+    adapter.write_input(&id, b"\n").expect("write");
+    // Read late, so the queue is full while the child writes.
+    std::thread::sleep(Duration::from_millis(200));
+    seen.until_exited();
+    seen.assert_ends();
+    seen.assert_shape();
+    let (delivered, dropped_chunks, _) = seen.output_accounting();
+    assert_eq!(dropped_chunks, 0, "an observed stream drops nothing");
+    assert_eq!(delivered, adapter.backend(&id).unwrap().output_bytes());
+    assert_eq!(seen.output.matches("flood line ").count(), 2000);
+    assert!(seen.output.contains("flood-done"));
 }
 
 #[test]

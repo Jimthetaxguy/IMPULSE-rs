@@ -90,7 +90,7 @@ Safety invariants in the current code:
 
 The graphical cockpit is **Dioxus Desktop + xterm.js**. It renders and invokes daemon contracts. Authoritative workbench state and policy stay in the Rust daemon. The ratatui TUI and the CLI stay first-class.
 
-`impulse-gui` / egui is frozen legacy code. It is excluded from the workspace and receives compile-maintenance only. It is not a functional fallback. Deletion waits on an honest release state (Track A / R1 in [`docs/plans/EGUI-DECOMMISSION.md`](docs/plans/EGUI-DECOMMISSION.md)), which is the same plan dated 2026-08-17. Deletion does not wait on a Dioxus-parity gate. Do not add product code, views, or egui rendering surface to `impulse-gui` or `impulse-term`.
+`impulse-gui` / egui is frozen legacy code. It is excluded from the workspace and receives compile-maintenance only. It is not a functional fallback. Deletion waits on an honest release state (Track A / R1 in [`docs/plans/EGUI-DECOMMISSION.md`](docs/plans/EGUI-DECOMMISSION.md)), which is the same plan dated 2026-08-17. Deletion does not wait on a Dioxus-parity gate. Do not add product code, views, or egui rendering surface to `impulse-gui` or to the egui surface of `impulse-term` (the modules behind its `egui` feature, such as `panel.rs` and `renderer.rs`). The framework-neutral part of `impulse-term` is live and stays in use: the PTY backend, write queue, context bridge, and the PTY `RuntimeAdapter` (ADR-0025 rules 4 and 5) live there by design.
 
 The Tauri-shaped adapter (`legacy-tauri-runtime` / `tauri-runtime` on `impulse-desktop`) is a separate compatibility layer. It stays until a packaged Dioxus app proves the host bridge and the required operator workflows. That acceptance is not the egui deletion gate.
 

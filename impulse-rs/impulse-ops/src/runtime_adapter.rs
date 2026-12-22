@@ -272,11 +272,16 @@ impl RuntimeDescriptor {
     }
 
     /// How the adapter supports `operation`, or `None` when it does not.
+    ///
+    /// A valid descriptor declares each operation at most once, but the
+    /// fields are public, so an unvalidated one can repeat an operation. The
+    /// weakest entry then wins: a duplicate can never raise trust.
     pub fn support_for(&self, operation: OptionalOperation) -> Option<OperationSupport> {
         self.optional_operations
             .iter()
-            .find(|declared| declared.operation == operation)
+            .filter(|declared| declared.operation == operation)
             .map(|declared| declared.support)
+            .min_by_key(|support| support.enforcement_ceiling())
     }
 }
 
@@ -326,7 +331,10 @@ pub struct LaunchSpec {
     pub program: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Working directory; it must exist. `None` keeps the launcher's own.
+    /// Working directory; it must exist. `None` leaves the choice to the
+    /// adapter. The PTY adapter, like every existing PTY launch, then starts
+    /// the runtime in its home directory (`HOME` after `env` is overlaid,
+    /// else the account's home), not in the launching process's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     /// Variables overlaid after inherited `IMPULSE_*` variables are removed.
@@ -393,8 +401,9 @@ pub struct RuntimeExit {
 
 /// One thing that happened to a runtime instance, in order.
 ///
-/// An instance's events are `Started`, then any number of `Output`, then at
-/// most one `Exited`, which is the last event.
+/// An instance's events are `Started`, then any number of `Output` and
+/// `OutputDropped`, then at most one `Exited`, which is the last event.
+/// `Started` and `Exited` are never dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuntimeEvent {
@@ -404,6 +413,14 @@ pub enum RuntimeEvent {
     },
     Output {
         bytes: Vec<u8>,
+    },
+    /// Output the adapter could not queue and discarded, at this point in the
+    /// stream: `chunks` output events holding `bytes` bytes in all. The PTY
+    /// adapter drops output only while nobody has taken the stream and its
+    /// buffer is full, so an unobserved runtime never stalls on its output.
+    OutputDropped {
+        chunks: u64,
+        bytes: u64,
     },
     Exited(RuntimeExit),
 }
@@ -488,6 +505,11 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Take the instance's event stream. There is one consumer per instance:
     /// a second call is refused with [`RuntimeAdapterError::AlreadyObserved`].
+    ///
+    /// Events produced before this call are buffered up to an adapter-defined
+    /// limit. Output past it may be discarded and is then reported in place
+    /// by [`RuntimeEvent::OutputDropped`]; `Started` and `Exited` are always
+    /// delivered.
     fn observe(&self, id: &RuntimeInstanceId) -> Result<RuntimeEventReceiver, RuntimeAdapterError>;
 
     /// Ask the runtime to stop, wait up to `grace`, then force it. Returns only
@@ -500,7 +522,9 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> Result<RuntimeTermination, RuntimeAdapterError>;
 
     /// The fold of every event the instance has produced so far, whether or
-    /// not anyone has taken its stream.
+    /// not anyone has taken its stream. It turns `Exited` only when the
+    /// `Exited` event is produced, which can be shortly after `terminate`
+    /// returns (see the adapter for how long).
     fn status(&self, id: &RuntimeInstanceId) -> Result<RuntimeStatus, RuntimeAdapterError>;
 
     fn resume(&self, _id: &RuntimeInstanceId) -> Result<(), RuntimeAdapterError> {
@@ -657,6 +681,43 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicated_operation_counts_at_its_weakest_entry() {
+        for entries in [
+            [OperationSupport::Native, OperationSupport::Emulated],
+            [OperationSupport::Emulated, OperationSupport::Native],
+        ] {
+            // Built directly, so it skips the validation that refuses it.
+            let descriptor = descriptor_with(&[
+                (OptionalOperation::Resume, entries[0]),
+                (OptionalOperation::Resume, entries[1]),
+            ]);
+            assert!(descriptor.validate().is_err());
+            assert_eq!(
+                descriptor.support_for(OptionalOperation::Resume),
+                Some(OperationSupport::Emulated),
+                "{entries:?}"
+            );
+            assert_eq!(
+                capability_enforcement(
+                    EnforcementStrength::Structural,
+                    &descriptor,
+                    &[OptionalOperation::Resume]
+                ),
+                EnforcementStrength::Mediated,
+                "{entries:?}"
+            );
+        }
+        let native_twice = descriptor_with(&[
+            (OptionalOperation::Resume, OperationSupport::Native),
+            (OptionalOperation::Resume, OperationSupport::Native),
+        ]);
+        assert_eq!(
+            native_twice.support_for(OptionalOperation::Resume),
+            Some(OperationSupport::Native)
+        );
+    }
+
+    #[test]
     fn descriptor_round_trips_and_refuses_duplicate_operations() {
         let descriptor = RuntimeDescriptor {
             version: Some("1.2.3".to_string()),
@@ -748,6 +809,10 @@ mod tests {
             RuntimeEvent::Output {
                 bytes: b"hi\n".to_vec(),
             },
+            RuntimeEvent::OutputDropped {
+                chunks: 2,
+                bytes: 10,
+            },
             RuntimeEvent::Exited(RuntimeExit {
                 code: None,
                 signal: Some("Killed".into()),
@@ -757,6 +822,10 @@ mod tests {
         assert_eq!(json[0], serde_json::json!({"kind": "started", "pid": 42}));
         assert_eq!(
             json[2],
+            serde_json::json!({"kind": "output_dropped", "chunks": 2, "bytes": 10})
+        );
+        assert_eq!(
+            json[3],
             serde_json::json!({"kind": "exited", "signal": "Killed"})
         );
         let back: Vec<RuntimeEvent> = serde_json::from_value(json).unwrap();
@@ -783,9 +852,13 @@ mod tests {
         assert_eq!(RuntimeStatus::from_events(&[]), RuntimeStatus::Launching);
         let started = RuntimeEvent::Started { pid: Some(7) };
         let output = RuntimeEvent::Output { bytes: vec![b'x'] };
+        let dropped = RuntimeEvent::OutputDropped {
+            chunks: 1,
+            bytes: 1,
+        };
         let exited = RuntimeEvent::Exited(exit.clone());
         assert_eq!(
-            RuntimeStatus::from_events([&started, &output]),
+            RuntimeStatus::from_events([&started, &output, &dropped]),
             RuntimeStatus::Running { pid: Some(7) }
         );
         let done = RuntimeStatus::from_events([&started, &output, &exited]);
